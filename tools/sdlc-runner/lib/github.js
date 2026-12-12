@@ -1,0 +1,122 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+/**
+ * Git + GitHub (`gh`) CLI wrapper with injectable execFn for testing.
+ */
+function defaultExec(bin, args, opts = {}) {
+  const res = spawnSync(bin, args, {
+    cwd: opts.cwd,
+    encoding: 'utf8',
+    env: opts.env ? { ...process.env, ...opts.env } : process.env,
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout || '',
+    stderr: res.stderr || '',
+  };
+}
+
+class GitHubClient {
+  constructor({ gitBin = 'git', ghBin = 'gh', execFn = defaultExec } = {}) {
+    this.gitBin = gitBin;
+    this.ghBin = ghBin;
+    this.execFn = execFn;
+  }
+
+  git(args, cwd, env = null) {
+    const res = this.execFn(this.gitBin, args, { cwd, env });
+    if (res.status !== 0) {
+      throw new Error(`git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+    }
+    return res.stdout.trim();
+  }
+
+  gh(args, cwd) {
+    const res = this.execFn(this.ghBin, args, { cwd });
+    if (res.status !== 0) {
+      throw new Error(`gh ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+    }
+    return res.stdout.trim();
+  }
+
+  /** Create or reset a worktree for a branch from origin/<baseBranch>. */
+  createWorktree({ repoPath, worktreePath, branchName, baseBranch, fromOrigin = true }) {
+    fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+    if (fs.existsSync(worktreePath)) {
+      this.execFn(this.gitBin, ['worktree', 'remove', '--force', worktreePath], { cwd: repoPath });
+    }
+    this.git(['fetch', 'origin', '--prune'], repoPath);
+
+    const remoteCheck = this.execFn(this.gitBin, ['ls-remote', '--heads', 'origin', branchName], { cwd: repoPath });
+    if (remoteCheck.status === 0 && remoteCheck.stdout.trim()) {
+      this.git(['worktree', 'add', '-B', branchName, worktreePath, `origin/${branchName}`], repoPath);
+    } else if (fromOrigin) {
+      this.git(['worktree', 'add', '-B', branchName, worktreePath, `origin/${baseBranch}`], repoPath);
+    } else {
+      this.git(['worktree', 'add', '-B', branchName, worktreePath, baseBranch], repoPath);
+    }
+    return worktreePath;
+  }
+
+  removeWorktree(repoPath, worktreePath) {
+    if (!fs.existsSync(worktreePath)) return;
+    this.execFn(this.gitBin, ['worktree', 'remove', '--force', worktreePath], { cwd: repoPath });
+  }
+
+  pushBranch(worktreePath, branchName) {
+    this.git(['push', '-u', 'origin', branchName], worktreePath);
+  }
+
+  /** Return changed files relative to worktree root (staged + unstaged + untracked). */
+  getChangedFiles(worktreePath) {
+    const out = this.git(['status', '--porcelain'], worktreePath);
+    if (!out) return [];
+    return out
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => line.slice(3).trim().replace(/^"(.*)"$/, '$1'));
+  }
+
+  /** Create a PR if none exists for branchName, or return existing PR URL. */
+  ensurePullRequest({ worktreePath, branchName, baseBranch, title, body, labels = [] }) {
+    const existingRaw = this.execFn(
+      this.ghBin,
+      ['pr', 'list', '--head', branchName, '--base', baseBranch, '--json', 'number,url,state', '--state', 'open'],
+      { cwd: worktreePath }
+    );
+    if (existingRaw.status === 0 && existingRaw.stdout.trim()) {
+      const parsed = JSON.parse(existingRaw.stdout);
+      if (parsed.length > 0) return parsed[0];
+    }
+
+    const args = ['pr', 'create', '--base', baseBranch, '--head', branchName, '--title', title, '--body', body];
+    for (const label of labels) {
+      args.push('--label', label);
+    }
+    const url = this.gh(args, worktreePath);
+    return { url, number: null, state: 'OPEN' };
+  }
+
+  addPrLabels(cwd, prRef, labels = []) {
+    if (!labels.length) return;
+    this.gh(['pr', 'edit', String(prRef), '--add-label', labels.join(',')], cwd);
+  }
+
+  commentOnPr(cwd, prRef, body) {
+    this.gh(['pr', 'comment', String(prRef), '--body', body], cwd);
+  }
+
+  mergePrAtCommit(cwd, prRef, expectedSha) {
+    this.gh(['pr', 'merge', String(prRef), '--squash', '--match-head-commit', expectedSha], cwd);
+  }
+}
+
+module.exports = {
+  GitHubClient,
+  defaultExec,
+};

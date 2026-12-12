@@ -1,0 +1,62 @@
+{
+  "runBy": "your-github-username",
+  "harnessVersion": "1.0.0",
+  "model": "gemini-2.5-pro",
+  "stageModels": {
+    "define": "gemini-2.5-flash",
+    "design": "gemini-2.5-flash",
+    "build-plan": "gemini-2.5-pro",
+    "build": "gemini-2.5-pro",
+    "review": "gemini-2.5-pro",
+    "fix": "gemini-2.5-pro",
+    "route": "gemini-2.5-pro",
+    "deploy": "gemini-2.5-flash",
+    "operate": "gemini-2.5-pro",
+    "learn": "gemini-2.5-flash"
+  },
+  "branchPrefix": "sdlc/",
+  "worktreeRoot": "./.sdlc-worktrees",
+  "logDir": "./.sdlc-logs",
+  "releaseRoot": "./.sdlc-releases",
+  "pollIntervalMinutes": 15,
+  "maxIssuesPerRun": 2,
+  "stageTimeoutMinutes": 20,
+  "buildTimeoutMinutes": 90,
+  "autoMergeMaxLines": 300,
+  "learnEnabled": true,
+  "buildAuthors": ["your-trello-username"],
+  "releaseAuthorizers": ["your-trello-username"],
+  "rolesPath": "./roles.json",
+  "planPolicyPath": "./plan-policy.json",
+  "trello": {
+    "boardId": "YOUR_TRELLO_BOARD_ID",
+    "apiKeyEnv": "TRELLO_API_KEY",
+    "tokenEnv": "TRELLO_TOKEN",
+    "lists": {
+      "idea": "Idea",
+      "defined": "Defined",
+      "specified": "Specified",
+      "planned": "Planned",
+      "built": "Built",
+      "verified": "Verified",
+      "staging": "Staging",
+      "operate": "Operate",
+      "done": "Done"
+    }
+  },
+  "defaultProject": "dental-crm",
+  "projects": {
+    "dental-crm": {
+      "repoPath": "../dental-crm",
+      "baseBranch": "develop",
+      "docsDir": "docs/stories",
+      "checkCommand": "npm test",
+      "deployCommand": "docker compose -f docker-compose.staging.yml up -d --build",
+      "rollbackCommand": "docker compose -f docker-compose.staging.yml down && git checkout HEAD~1 && docker compose -f docker-compose.staging.yml up -d",
+      "healthChecks": [
+        { "url": "http://localhost:3000/api/health" }
+      ],
+      "autoMerge": false
+    }
+  }
+}

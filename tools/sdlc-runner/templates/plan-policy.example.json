@@ -1,0 +1,33 @@
+{
+  "default": {
+    "infrastructure": [
+      "Dockerfile*",
+      "*/Dockerfile*",
+      "docker-compose*.yml",
+      "*nginx*.conf",
+      "scripts/deploy*",
+      ".npmrc",
+      "*/.npmrc"
+    ],
+    "security": [
+      "*auth*",
+      "*session*",
+      "*crypto*",
+      "*password*",
+      "*token*"
+    ],
+    "schema": [
+      "*migration*",
+      "*.sql",
+      "*prisma/schema*"
+    ]
+  },
+  "projects": {
+    "dental-crm": {
+      "personal-data": [
+        "*patient*",
+        "*medical*"
+      ]
+    }
+  }
+}

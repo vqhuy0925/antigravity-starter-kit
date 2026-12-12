@@ -1,0 +1,181 @@
+'use strict';
+
+const AI_COMMENT_PREFIX = '**AI Agent —';
+const NO_OPEN_QUESTIONS_MARKER = '<!-- ai-sdlc:no-open-questions -->';
+
+/**
+ * Zero-dependency Trello REST client using native fetch.
+ * Supports dependency injection of fetchImpl for deterministic testing.
+ */
+class TrelloClient {
+  constructor({ apiKey, token, boardId, fetchImpl = fetch, baseUrl = 'https://api.trello.com/1' }) {
+    this.apiKey = apiKey;
+    this.token = token;
+    this.boardId = boardId;
+    this.fetchImpl = fetchImpl;
+    this.baseUrl = baseUrl;
+    this._listsCache = null;
+    this._labelsCache = null;
+  }
+
+  async request(method, path, query = {}, body = null) {
+    if (!this.apiKey || !this.token) {
+      throw new Error('Missing Trello credentials (TRELLO_API_KEY / TRELLO_TOKEN)');
+    }
+    const url = new URL(`${this.baseUrl}${path}`);
+    url.searchParams.set('key', this.apiKey);
+    url.searchParams.set('token', this.token);
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    }
+    const opts = { method, headers: { Accept: 'application/json' } };
+    if (body !== null) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const res = await this.fetchImpl(url.toString(), opts);
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Trello API ${method} ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+    }
+    return res.json();
+  }
+
+  async getLists(force = false) {
+    if (!this._listsCache || force) {
+      this._listsCache = await this.request('GET', `/boards/${this.boardId}/lists`, { filter: 'open' });
+    }
+    return this._listsCache;
+  }
+
+  async getListIdByName(name) {
+    const lists = await this.getLists();
+    const match = lists.find((l) => l.name.toLowerCase() === String(name).toLowerCase());
+    return match ? match.id : null;
+  }
+
+  async getCardsInList(listName) {
+    const listId = await this.getListIdByName(listName);
+    if (!listId) return [];
+    return this.request('GET', `/lists/${listId}/cards`, {
+      fields: 'id,idShort,name,desc,labels,idList,dateLastActivity,shortUrl,closed',
+    });
+  }
+
+  async getBoardLabels(force = false) {
+    if (!this._labelsCache || force) {
+      this._labelsCache = await this.request('GET', `/boards/${this.boardId}/labels`, { limit: 200 });
+    }
+    return this._labelsCache;
+  }
+
+  async ensureLabel(name, color = 'sky') {
+    const labels = await this.getBoardLabels();
+    const existing = labels.find((l) => l.name === name);
+    if (existing) return existing;
+    const created = await this.request('POST', '/labels', {
+      name,
+      color,
+      idBoard: this.boardId,
+    });
+    this._labelsCache = [...labels, created];
+    return created;
+  }
+
+  async addLabelToCard(cardId, labelName, color = 'sky') {
+    const label = await this.ensureLabel(labelName, color);
+    await this.request('POST', `/cards/${cardId}/idLabels`, { value: label.id });
+    return label;
+  }
+
+  async removeLabelFromCard(cardId, labelName) {
+    const labels = await this.getBoardLabels();
+    const label = labels.find((l) => l.name === labelName);
+    if (!label) return false;
+    try {
+      await this.request('DELETE', `/cards/${cardId}/idLabels/${label.id}`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async moveCardToList(cardId, listName) {
+    const listId = await this.getListIdByName(listName);
+    if (!listId) throw new Error(`Trello list '${listName}' not found on board ${this.boardId}`);
+    return this.request('PUT', `/cards/${cardId}`, { idList: listId });
+  }
+
+  async getCardComments(cardId) {
+    const actions = await this.request('GET', `/cards/${cardId}/actions`, {
+      filter: 'commentCard',
+      limit: 50,
+    });
+    return actions.map((a) => ({
+      id: a.id,
+      date: a.date,
+      author: a.memberCreator ? a.memberCreator.username : 'unknown',
+      text: (a.data && a.data.text) || '',
+    }));
+  }
+
+  async addComment(cardId, text) {
+    return this.request('POST', `/cards/${cardId}/actions/comments`, {}, { text });
+  }
+
+  async createCard({ listName, name, desc, labels = [] }) {
+    const listId = await this.getListIdByName(listName);
+    if (!listId) throw new Error(`Trello list '${listName}' not found`);
+    const card = await this.request('POST', '/cards', { idList: listId, name, desc });
+    for (const labelName of labels) {
+      await this.addLabelToCard(card.id, labelName);
+    }
+    return card;
+  }
+
+  /**
+   * Claim a card with a working label (`ai-working:<stage>`), returning false if already claimed or failed.
+   */
+  async claimCard(card, stage, dryRun = false) {
+    const labelNames = (card.labels || []).map((l) => l.name);
+    const workingLabel = `ai-working:${stage}`;
+    const failedLabel = `ai-${stage}-failed`;
+    if (labelNames.includes(workingLabel) || labelNames.includes(failedLabel)) {
+      return false;
+    }
+    if (!dryRun) {
+      await this.addLabelToCard(card.id, workingLabel, 'yellow');
+    }
+    return true;
+  }
+
+  async releaseClaim(cardId, stage, dryRun = false) {
+    if (!dryRun) {
+      await this.removeLabelFromCard(cardId, `ai-working:${stage}`);
+    }
+  }
+}
+
+/** Extract `project:<name>` label from a Trello card, or null. */
+function getCardProject(card, defaultProject = null) {
+  const labels = (card.labels || []).map((l) => l.name);
+  const proj = labels.find((n) => n.startsWith('project:'));
+  return proj ? proj.slice('project:'.length) : defaultProject;
+}
+
+/** Determine whether a Defined card is ready for the Design stage. */
+function isDesignReady(comments) {
+  if (!comments || comments.length === 0) return false;
+  // Trello returns comments newest-first
+  const newest = comments[0];
+  if (!newest.text.startsWith(AI_COMMENT_PREFIX)) return true;
+  return newest.text.includes(NO_OPEN_QUESTIONS_MARKER);
+}
+
+module.exports = {
+  AI_COMMENT_PREFIX,
+  NO_OPEN_QUESTIONS_MARKER,
+  TrelloClient,
+  getCardProject,
+  isDesignReady,
+};

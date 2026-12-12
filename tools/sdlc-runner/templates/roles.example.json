@@ -1,0 +1,13 @@
+{
+  "*": {
+    "PO": ["your-po-username"],
+    "Dev": ["your-dev-username"],
+    "QE": ["your-qe-username"],
+    "Govern": ["your-po-username", "your-dev-username", "your-qe-username"]
+  },
+  "dental-crm": {
+    "PO": ["your-po-username"],
+    "Dev": ["your-dev-username"],
+    "QE": ["your-qe-username"]
+  }
+}
