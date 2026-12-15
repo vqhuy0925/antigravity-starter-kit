@@ -1,0 +1,45 @@
+{
+  "default": {
+    "infrastructure": [
+      "Dockerfile*",
+      "*/Dockerfile*",
+      "docker-compose*.yml",
+      "*nginx*.conf",
+      "scripts/deploy*",
+      ".npmrc",
+      "*/.npmrc"
+    ],
+    "security": [
+      "*auth*",
+      "*session*",
+      "*crypto*",
+      "*password*",
+      "*token*",
+      "*jwt*",
+      "*.pem"
+    ],
+    "schema": [
+      "*migration*",
+      "*changeLog*",
+      "*.sql",
+      "*prisma/schema*"
+    ]
+  },
+  "projects": {
+    "acme-backend": {
+      "personal-data": [
+        "*customer*",
+        "*medical*"
+      ]
+    },
+    "acme-ui": {
+      "personal-data": [
+        "*customer*",
+        "*medical*"
+      ],
+      "build-config": [
+        "quasar.config.ts"
+      ]
+    }
+  }
+}

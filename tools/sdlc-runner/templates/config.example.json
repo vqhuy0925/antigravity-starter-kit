@@ -1,0 +1,76 @@
+{
+  "runBy": "your-github-username",
+  "harnessVersion": "1.0.0",
+  "cli": "agy",
+  "agyBin": "agy",
+  "model": null,
+  "stageModels": {},
+  "branchPrefix": "sdlc/",
+  "worktreeRoot": "./.sdlc-worktrees",
+  "logDir": "./.sdlc-logs",
+  "releaseRoot": "./.sdlc-releases",
+  "pollIntervalMinutes": 5,
+  "maxIssuesPerRun": 2,
+  "stageTimeoutMinutes": 20,
+  "buildTimeoutMinutes": 90,
+  "autoMergeMaxLines": 300,
+  "learnEnabled": false,
+  "requireProjectLabel": true,
+  "buildAuthors": ["your-trello-username"],
+  "releaseAuthorizers": ["your-trello-username"],
+  "rolesPath": "./roles.json",
+  "planPolicyPath": "./plan-policy.json",
+  "trello": {
+    "boardId": "YOUR_TRELLO_BOARD_ID",
+    "apiKeyEnv": "TRELLO_API_KEY",
+    "tokenEnv": "TRELLO_TOKEN",
+    "lists": {
+      "backlog": "Backlog",
+      "idea": "To Do",
+      "defined": "Doing",
+      "specified": "Doing",
+      "planned": "Doing",
+      "built": "Doing",
+      "verified": "Ready to Test",
+      "staging": "Ready to Test",
+      "operate": "Backlog",
+      "done": "Done"
+    }
+  },
+  "telegram": {
+    "enabled": false,
+    "botTokenEnv": "TELEGRAM_BOT_TOKEN",
+    "chatId": "YOUR_TELEGRAM_GROUP_CHAT_ID",
+    "allowedUserIds": []
+  },
+  "defaultProject": "acme-app",
+  "projects": {
+    "acme-app": {
+      "docsRepo": "acme-knowledge",
+      "docsDir": "docs/stories",
+      "repos": {
+        "acme-backend": {
+          "repoPath": "./repos/acme-backend",
+          "baseBranch": "main",
+          "checkCommand": ".\\gradlew.bat test"
+        },
+        "acme-ui": {
+          "repoPath": "./repos/acme-ui",
+          "baseBranch": "main",
+          "checkCommand": "(if not exist node_modules npm ci --prefer-offline --no-audit) && npm run lint && npm run test:unit",
+          "e2eCommand": "(if not exist node_modules npm ci --prefer-offline --no-audit) && npm run test:e2e"
+        },
+        "acme-knowledge": {
+          "repoPath": "./repos/acme-knowledge",
+          "baseBranch": "main",
+          "checkCommand": "node tools/lint.mjs && node --test tools/test/*.test.mjs"
+        }
+      },
+      "deployCommand": null,
+      "rollbackCommand": null,
+      "healthChecks": [],
+      "logChecks": [],
+      "autoMerge": false
+    }
+  }
+}

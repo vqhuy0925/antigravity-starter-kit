@@ -28,12 +28,14 @@ Options:
   -g, --global     Install globally to ~/.gemini/config/plugins/antigravity-starter-kit
   -l, --local      Install locally to current project (.agents/plugins/antigravity-starter-kit)
   -v, --verify     Verify all security hooks and guardrails
+  level4 <cmd>     Run the Level 4 Antigravity (agy) SDLC runner (watch|loop|run|doctor)
   -h, --help       Show this help message
 
 Examples:
   npx antigravity-starter-kit --global
   npx antigravity-starter-kit --local
   npx antigravity-starter-kit --verify
+  npx antigravity-starter-kit level4 doctor --config ./sdlc-level4.config.json
 `);
 }
 
@@ -178,6 +180,12 @@ function verifyHooks() {
 }
 
 const args = process.argv.slice(2);
+
+if (args[0] === 'level4' || args[0] === '--level4') {
+  const runnerCli = path.resolve(__dirname, '..', 'tools', 'sdlc-runner', 'cli.js');
+  const res = spawnSync(process.execPath, [runnerCli, ...args.slice(1)], { stdio: 'inherit' });
+  process.exit(res.status ?? 1);
+}
 
 if (args.length === 0 || args.includes('-h') || args.includes('--help')) {
   printHelp();
