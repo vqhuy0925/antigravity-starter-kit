@@ -71,8 +71,16 @@ function loadConfig(configPath) {
     models.default = raw.model;
   }
 
+  const checkTimeoutMinutes = Number(raw.checkTimeoutMinutes || 20);
+  const e2eTimeoutMinutes = Number(raw.e2eTimeoutMinutes || 15);
+  const maxRepairRounds = typeof raw.maxRepairRounds === 'number'
+    ? { default: raw.maxRepairRounds }
+    : { default: 2, ...(raw.maxRepairRounds && typeof raw.maxRepairRounds === 'object' ? raw.maxRepairRounds : {}) };
+
   const projects = {};
   for (const [name, proj] of Object.entries(raw.projects || {})) {
+    const projCheckTimeout = Number(proj.checkTimeoutMinutes || checkTimeoutMinutes);
+    const projE2eTimeout = Number(proj.e2eTimeoutMinutes || e2eTimeoutMinutes);
     let repos = null;
     if (proj.repos && typeof proj.repos === 'object' && Object.keys(proj.repos).length > 0) {
       repos = {};
@@ -83,6 +91,12 @@ function loadConfig(configPath) {
           baseBranch: rCfg.baseBranch || proj.baseBranch || raw.baseBranch || 'main',
           checkCommand: rCfg.checkCommand || proj.checkCommand || 'npm test',
           e2eCommand: rCfg.e2eCommand || null,
+          setupCommand: rCfg.setupCommand || null,
+          preflight: Array.isArray(rCfg.preflight) ? rCfg.preflight : [],
+          generatedPaths: Array.isArray(rCfg.generatedPaths) ? rCfg.generatedPaths : [],
+          protectedPaths: Array.isArray(rCfg.protectedPaths) ? rCfg.protectedPaths : [],
+          checkTimeoutMinutes: Number(rCfg.checkTimeoutMinutes || projCheckTimeout),
+          e2eTimeoutMinutes: Number(rCfg.e2eTimeoutMinutes || projE2eTimeout),
         };
       }
     }
@@ -91,6 +105,12 @@ function loadConfig(configPath) {
     const primaryRepoPath = proj.repoPath
       ? path.resolve(baseDir, proj.repoPath)
       : (docsRepo && repos[docsRepo] ? repos[docsRepo].repoPath : null);
+
+    const deployCommand = proj.deployCommand || null;
+    const deployRepo = proj.deployRepo || null;
+    if (repoKeys.length > 1 && deployCommand && !(deployRepo && repos[deployRepo])) {
+      throw new Error(`Project '${name}' has several repositories and a deployCommand: set deployRepo to one of ${repoKeys.join(', ')}`);
+    }
 
     projects[name] = {
       name,
@@ -101,7 +121,16 @@ function loadConfig(configPath) {
       docsDir: proj.docsDir || 'docs/stories',
       checkCommand: proj.checkCommand || 'npm test',
       e2eCommand: proj.e2eCommand || null,
-      deployCommand: proj.deployCommand || null,
+      deployCommand,
+      deployRepo,
+      healthTimeoutSeconds: Number(proj.healthTimeoutSeconds || 180),
+      deployPreflight: Array.isArray(proj.deployPreflight) ? proj.deployPreflight : [],
+      setupCommand: proj.setupCommand || null,
+      preflight: Array.isArray(proj.preflight) ? proj.preflight : [],
+      generatedPaths: Array.isArray(proj.generatedPaths) ? proj.generatedPaths : [],
+      protectedPaths: Array.isArray(proj.protectedPaths) ? proj.protectedPaths : [],
+      checkTimeoutMinutes: projCheckTimeout,
+      e2eTimeoutMinutes: projE2eTimeout,
       rollbackCommand: proj.rollbackCommand || null,
       healthChecks: Array.isArray(proj.healthChecks) ? proj.healthChecks : [],
       logChecks: Array.isArray(proj.logChecks) ? proj.logChecks : [],
@@ -133,6 +162,11 @@ function loadConfig(configPath) {
     lockMinutes: Number(raw.lockMinutes || 60),
     stageTimeoutMinutes: Number(raw.stageTimeoutMinutes || 20),
     buildTimeoutMinutes: Number(raw.buildTimeoutMinutes || 90),
+    checkTimeoutMinutes,
+    e2eTimeoutMinutes,
+    deployTimeoutMinutes: Number(raw.deployTimeoutMinutes || 30),
+    maxRepairRounds,
+    requires: raw.requires && typeof raw.requires === 'object' ? raw.requires : {},
     autoMergeMaxLines: Number(raw.autoMergeMaxLines || 300),
     operateFailThreshold: Number(raw.operateFailThreshold || 2),
     learnEnabled: Boolean(raw.learnEnabled ?? true),
@@ -167,6 +201,13 @@ function getStageModel(config, stage) {
   return config.cli === 'gemini' ? 'gemini-2.5-pro' : null;
 }
 
+/** Repair rounds allowed for a stage: its own value, else the default. */
+function getRepairRounds(config, stage) {
+  const rounds = config.maxRepairRounds || {};
+  const n = rounds[stage] !== undefined ? rounds[stage] : rounds.default;
+  return Number.isFinite(Number(n)) ? Number(n) : 2;
+}
+
 /** Resolve project configuration by project name or fallback defaultProject. */
 function getProjectConfig(config, projectName) {
   const name = projectName || config.defaultProject;
@@ -183,4 +224,5 @@ module.exports = {
   loadConfig,
   getStageModel,
   getProjectConfig,
+  getRepairRounds,
 };
