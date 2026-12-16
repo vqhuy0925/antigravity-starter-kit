@@ -57,7 +57,8 @@ function createRun(def) {
       return path.join(config.logDir, 'runs', `${card.idShort}-${def.name}-${safe}-${stamp}.log`);
     },
   };
-  internals.set(run, { worktreesAttempted: false, keepWorktree: false, pushError: null });
+  // pending: { snap, stage } of agent work not judged or committed yet; salvage: 'committed' | 'kept'.
+  internals.set(run, { worktreesAttempted: false, keepWorktree: false, pushError: null, pending: null, salvage: null });
   return run;
 }
 
@@ -277,6 +278,7 @@ async function runAgentStep(run, step) {
   }
   const snap = captureTree(run);
   run.snapshot = snap.hashes;
+  if (!step.readOnly) priv(run).pending = { snap, stage: step.stage };
   const res = await runAgent(run, { stage: step.stage, skill: step.skill, files: step.files ? step.files(run) : {} });
   const changed = changesSince(run, snap);
 
@@ -298,6 +300,7 @@ async function runAgentStep(run, step) {
   }
   const message = step.commitMessage || `wip(${def.proj.name}): ${def.name} checkpoint for #${card.idShort}`;
   checkpoint(run, changed, message, step.stage);
+  priv(run).pending = null;
   logEvent(run, step.name, 'ok', startedAt, res.logPath);
   return null;
 }
@@ -437,6 +440,7 @@ async function repairGate(run, redIndex, failure) {
     const startedAt = now(run);
     const snap = base || captureTree(run);
     run.snapshot = snap.hashes;
+    priv(run).pending = { snap, stage: railsStage };
     const res = await runAgent(run, {
       stage: 'repair',
       skill: 'sdlc-repair',
@@ -453,6 +457,7 @@ async function repairGate(run, redIndex, failure) {
     base = null;
     const touched = protectedChanges(run, changed);
     checkpoint(run, changed, `wip(${def.proj.name}): ${def.name} repair ${n} for #${card.idShort}`, railsStage);
+    priv(run).pending = null;
     if (touched.length > 0) {
       logEvent(run, name, 'needs-human', startedAt, res.logPath);
       throw new StageFailure({
@@ -516,6 +521,35 @@ function pushWork(run) {
   }
 }
 
+/**
+ * After a failure, keep agent work that was never judged (design 3.5): rails green, commit it as a
+ * checkpoint; rails red, nothing changed in dryRun, or the salvage itself failing, keep the worktree.
+ */
+function salvagePartialWork(run) {
+  const p = priv(run);
+  const pending = p.pending;
+  p.pending = null;
+  if (!pending || run.worktrees.length === 0) return;
+  const { def } = run;
+  const keep = () => {
+    p.keepWorktree = true;
+    p.salvage = 'kept';
+  };
+  try {
+    const changed = changesSince(run, pending.snap);
+    if (!Object.values(changed).some((files) => files.length > 0)) return;
+    if (def.ctx.dryRun || !judgeRails(run, pending.stage, changed).ok) {
+      keep();
+      return;
+    }
+    const before = run.checkpoints.length;
+    checkpoint(run, changed, `wip(${def.proj.name}): ${def.name} partial work for #${def.ctx.card.idShort}`, pending.stage);
+    if (run.checkpoints.length > before) p.salvage = 'committed';
+  } catch (_) {
+    keep();
+  }
+}
+
 function headSha(run) {
   if (run.worktrees.length === 0) return null;
   try {
@@ -550,8 +584,12 @@ function buildComment(run, failure) {
     logPath: failure.logPath,
   });
   if (p.keepWorktree) {
-    const why = p.pushError ? `the push failed (${p.pushError})` : 'the last changes are not committed';
+    const why = p.pushError ? `the push failed (${p.pushError})`
+      : p.salvage === 'kept' ? 'the partial work of the failed step is not committed'
+        : 'the last changes are not committed';
     comment += `\n\nWorktree kept at \`${run.worktreePath}\`: ${why}.`;
+  } else if (p.salvage === 'committed') {
+    comment += '\n\nPartial work of the failed step was committed as a checkpoint.';
   }
   return comment;
 }
@@ -618,6 +656,7 @@ async function execute(run) {
     stop = await runSteps(run);
   } catch (err) {
     failure = toFailure(err);
+    salvagePartialWork(run);
   }
 
   try {

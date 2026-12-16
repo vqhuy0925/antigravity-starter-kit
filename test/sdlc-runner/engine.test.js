@@ -490,6 +490,45 @@ test('a repair round is judged by the rails of the step it repairs', async () =>
   assert.match(commentCalls(t.trello)[0], /Worktree kept at/);
 });
 
+test('an agent failing twice in a writing step keeps its partial work as a checkpoint', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' }, 1), writes({}, 1)] });
+  t.def.steps = [agentStep()];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'agent');
+  assert.match(originFiles(t.originPath), /src\/a\.js/);
+  assert.match(originLog(t.originPath), /build partial work for #7/);
+  assert.match(commentCalls(t.trello)[0], /[Pp]artial work/);
+});
+
+test('a repair agent failing twice keeps its partial fix as a checkpoint', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' }), writes({ 'src/fix.js': 'fix\n' }, 1), writes({}, 1)] });
+  t.def.steps = [agentStep(), gateStep(alwaysRed)];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'agent');
+  assert.match(originFiles(t.originPath), /src\/fix\.js/);
+});
+
+test('a gate throwing a plain error is harness; the claim is released and the work pushed', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.steps = [agentStep(), gateStep(async () => { throw new Error('boom'); })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'harness');
+  assert.ok(t.trello.calls.some((c) => c[0] === 'releaseClaim'));
+  assert.deepStrictEqual(t.state.getBlocked(t.card.id), null);
+  assert.match(originFiles(t.originPath), /src\/a\.js/);
+});
+
+test('partial work that fails rails is not committed; the worktree is kept and named', async () => {
+  const t = makeDef({ agent: [writes({ 'src/oops.js': 'x\n' }, 1), writes({}, 1)] });
+  t.def.name = 'define';
+  t.def.steps = [agentStep({ name: 'define-agent', stage: 'define', skill: 'sdlc-define' })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'agent');
+  assert.ok(!originBranchExists(t.originPath), 'nothing from it on origin');
+  assert.ok(fs.existsSync(path.join(t.worktreePath, 'src', 'oops.js')), 'worktree kept');
+  assert.ok(commentCalls(t.trello)[0].includes(t.worktreePath));
+});
+
 test('repair has a prompt and may write like build', () => {
   const { STAGE_PROMPTS } = require('../../tools/sdlc-runner/lib/gemini');
   const { isPathAllowedForStage } = require('../../tools/sdlc-runner/lib/rails');
