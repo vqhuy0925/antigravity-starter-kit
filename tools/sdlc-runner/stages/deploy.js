@@ -4,8 +4,22 @@ const fs = require('fs');
 const path = require('path');
 const { getCardProject } = require('../lib/trello');
 const { getProjectConfig } = require('../lib/config');
-const { prepareStageWorkspace } = require('../lib/gemini');
-const { readOptionalFile, runShellCommand, resolveSkillDir } = require('./common');
+const { RunnerState } = require('../lib/claims');
+const { runStage, reportFailure } = require('../lib/stage-engine');
+const { runPreflight } = require('../lib/preflight');
+const { StageFailure, tailOutput } = require('../lib/failure');
+const {
+  getStoryBranch,
+  getStoryFolderName,
+  getWorkspaceDocsDir,
+  getReposContext,
+  getProjectRepos,
+  readOptionalFile,
+  runShellCommand,
+} = require('./common');
+
+const AI_IDENTITY = ['-c', 'user.name=AI Agent', '-c', 'user.email=ai-agent@noreply.local'];
+const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function getReleaseStatePath(config, projectName) {
   return path.join(config.releaseRoot, projectName, 'current.json');
@@ -17,7 +31,15 @@ function saveReleaseState(config, projectName, state) {
   fs.writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf8');
 }
 
-async function probeHealthChecks(healthChecks = [], fetchImpl = fetch) {
+/** The clone `deployCommand` and `rollbackCommand` run in: the `deployRepo` clone, or `repoPath`. */
+function getDeployCwd(proj) {
+  return proj.deployRepo && proj.repos && proj.repos[proj.deployRepo]
+    ? proj.repos[proj.deployRepo].repoPath
+    : proj.repoPath;
+}
+
+/** One round over every health check: the failures, a probe that throws included. */
+async function probeOnce(healthChecks, fetchImpl) {
   const failures = [];
   for (const hc of healthChecks) {
     const url = typeof hc === 'string' ? hc : hc.url;
@@ -32,156 +54,344 @@ async function probeHealthChecks(healthChecks = [], fetchImpl = fetch) {
 }
 
 /**
- * Deploy stage (Staging):
- * - Without `release:approved`: prepares release notes & risk via Antigravity CLI, marks `release-ready`.
- * - With `release:approved`: executes staging deployCommand, probes healthChecks, auto-rolls back + creates Incident card on failure.
+ * Probe every `intervalSeconds` until every check is green or `timeoutSeconds` have passed
+ * (0: one round). Returns the failures of the last round.
  */
-async function runDeployStage({ card, config, trello, gh, gemini, telegram = null, fetchImpl = fetch, dryRun = false }) {
-  const labels = (card.labels || []).map((l) => l.name);
-  const projectName = getCardProject(card, config.defaultProject);
-  const proj = getProjectConfig(config, projectName);
+async function probeHealthChecks(healthChecks = [], fetchImpl = fetch, { timeoutSeconds = 0, intervalSeconds = 10, sleep = realSleep } = {}) {
+  const rounds = timeoutSeconds > 0 && intervalSeconds > 0 ? Math.floor(timeoutSeconds / intervalSeconds) + 1 : 1;
+  let failures = [];
+  for (let round = 1; round <= rounds; round++) {
+    if (round > 1) await sleep(intervalSeconds * 1000);
+    failures = await probeOnce(healthChecks, fetchImpl);
+    if (failures.length === 0) break;
+  }
+  return failures;
+}
 
-  // Phase 1: Prepare release if not yet release-ready
-  if (!labels.includes('release-ready')) {
-    const claimed = await trello.claimCard(card, 'deploy', dryRun);
-    if (!claimed) return { status: 'skipped', reason: 'already claimed or failed' };
+function mergeInProgress(gh, cwd) {
+  try {
+    gh.git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], cwd);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
-    const worktreePath = path.join(config.worktreeRoot, `${card.idShort}-prepare`);
-    try {
-      gh.createWorktree({
-        repoPath: proj.repoPath,
-        worktreePath,
-        branchName: `prepare-${card.idShort}`,
-        baseBranch: proj.baseBranch,
-      });
+/**
+ * Preparation (spec 7): the story branch of every repository with its base merged in, and a
+ * read-only agent that writes the release notes. Nothing of it is committed or pushed.
+ */
+async function prepareRelease({ card, config, trello, gh, gemini, telegram, dryRun, state, runCmd, proj }) {
+  const branchName = getStoryBranch(config, card);
+  const storySlug = getStoryFolderName(card);
+  const reposContext = getReposContext(proj);
+  const ctx = { card, config, trello, gh, gemini, telegram, dryRun, runCmd, state };
 
-      prepareStageWorkspace({
-        worktreePath,
-        skillDir: resolveSkillDir(config, 'sdlc-deploy'),
-        files: {
-          'card.json': card,
-          'context.json': { project: proj.name, baseBranch: proj.baseBranch, target: 'staging' },
-        },
-      });
-
-      const prepRes = await gemini.runStage({ stage: 'deploy', worktreePath, cardId: card.idShort });
-      if (prepRes && (prepRes.exitCode !== 0 || prepRes.timedOut)) {
-        throw new Error(`Agent (${config.cli || 'agy'}) deploy-prepare failed (exit ${prepRes.exitCode})`);
+  // The merge stays uncommitted, so it is never pushed; a repository that conflicts keeps its story branch alone.
+  const mergeBase = async (run) => {
+    const skipped = [];
+    for (const wt of run.worktrees) {
+      try {
+        gh.git([...AI_IDENTITY, 'merge', '--no-commit', '--no-ff', `origin/${wt.baseBranch}`], wt.wtPath);
+      } catch (_) {
+        if (mergeInProgress(gh, wt.wtPath)) gh.git(['merge', '--abort'], wt.wtPath);
+        skipped.push(wt.key);
       }
-      const notes = readOptionalFile(path.join(worktreePath, '.define/release-notes.md')) ||
-        `Staging release prepared for #${card.idShort} (${card.name}).`;
+    }
+    run.data.skippedMerges = skipped;
+    return null;
+  };
 
-      if (!dryRun) {
-        await trello.addLabelToCard(card.id, 'release-ready', 'sky');
-        await trello.addComment(
-          card.id,
-          `**AI Agent — Staging Release Ready (#${card.idShort})**\n\n${notes}\n\nAdd label \`release:approved\` (or reply \`approve\` on Telegram) to deploy to staging.`
-        );
-        if (telegram && telegram.isConfigured()) {
-          await telegram.notifyHumanGate({
-            card,
-            stage: 'deploy',
-            project: proj.name,
-            title: `Staging release approval: ${card.name}`,
-            body: notes,
-            hint: `Reply "approve" to this message (or send "/approve ${card.idShort}") to deploy to staging.`,
-          }).catch(() => {});
-        }
+  const agentFiles = () => ({
+    'context.json': {
+      project: proj.name,
+      baseBranch: proj.baseBranch,
+      target: 'staging',
+      docsDir: getWorkspaceDocsDir(proj),
+      storySlug,
+      branchName,
+      ...(reposContext ? { repos: reposContext } : {}),
+    },
+  });
+
+  return runStage({
+    name: 'deploy',
+    ctx,
+    proj,
+    branchName,
+    storySlug,
+    worktreeName: `${card.idShort}-deploy`,
+    fromOrigin: false,
+    steps: [
+      { type: 'runner', name: 'merge-base', run: mergeBase },
+      { type: 'agent', name: 'prepare', stage: 'deploy', skill: 'sdlc-deploy', readOnly: true, files: agentFiles },
+    ],
+    nextOnFailure: 'Read the log, then remove the `ai-deploy-failed` label to prepare the release again.',
+    onSuccess: async (run) => {
+      const notes = readOptionalFile(path.join(run.worktreePath, '.define/release-notes.md')) ||
+        `Staging release prepared for #${card.idShort} (${card.name}).`;
+      const skipped = run.data.skippedMerges || [];
+      const skippedLine = skipped.length
+        ? `\n\nNot merged with the base for these notes (conflict): ${skipped.join(', ')}`
+        : '';
+      await trello.addLabelToCard(card.id, 'release-ready', 'sky');
+      await trello.addComment(
+        card.id,
+        `**AI Agent — Staging Release Ready (#${card.idShort})**\n\n${notes}${skippedLine}\n\nAdd label \`release:approved\` (or reply \`approve\` on Telegram) to deploy to staging.`
+      );
+      if (telegram && telegram.isConfigured()) {
+        await telegram.notifyHumanGate({
+          card,
+          stage: 'deploy',
+          project: proj.name,
+          title: `Staging release approval: ${card.name}`,
+          body: notes,
+          hint: `Reply "approve" to this message (or send "/approve ${card.idShort}") to deploy to staging.`,
+        }).catch(() => {});
       }
       return { status: 'release-ready' };
+    },
+  });
+}
+
+function environmentFailure(cause, err) {
+  return new StageFailure({ failureClass: 'environment', cause, output: err ? tailOutput(err.message || String(err)) : '' });
+}
+
+/** Step 3: each clone on its base at `origin/<base>`, fast-forward only. Never discards anything. */
+function bringClonesToBase(gh, proj) {
+  for (const repo of getProjectRepos(proj)) {
+    const cwd = repo.repoPath;
+    const base = repo.baseBranch;
+    try {
+      gh.git(['fetch', 'origin'], cwd);
     } catch (err) {
-      if (!dryRun) {
-        await trello.addLabelToCard(card.id, 'ai-deploy-failed', 'red').catch(() => {});
-        await trello.addComment(card.id, `**AI Agent — Deploy Prepare Failed**\n\n${err.message}`).catch(() => {});
-      }
-      return { status: 'failed', error: err.message };
-    } finally {
-      await trello.releaseClaim(card.id, 'deploy', dryRun).catch(() => {});
-      gh.removeWorktree(proj.repoPath, worktreePath);
+      throw environmentFailure(`git fetch failed in the clone of ${repo.key} (${cwd})`, err);
+    }
+    let dirty;
+    try {
+      dirty = gh.git(['status', '--porcelain', '--untracked-files=no'], cwd);
+    } catch (err) {
+      throw environmentFailure(`git status failed in the clone of ${repo.key} (${cwd})`, err);
+    }
+    if (dirty) {
+      throw new StageFailure({
+        failureClass: 'environment',
+        cause: `the clone of ${repo.key} has local changes (${cwd}); commit, stash or remove them`,
+        output: dirty,
+      });
+    }
+    try {
+      gh.git(['checkout', base], cwd);
+    } catch (err) {
+      throw environmentFailure(`cannot check out ${base} in the clone of ${repo.key} (${cwd})`, err);
+    }
+    try {
+      gh.git(['merge', '--ff-only', `origin/${base}`], cwd);
+    } catch (err) {
+      throw environmentFailure(`cannot fast-forward ${base} to origin/${base} in the clone of ${repo.key} (${cwd})`, err);
     }
   }
+}
 
-  // Phase 2: Execute staging deploy once `release:approved` is present
+function commandWhy(res) {
+  return res.timedOut ? 'timed out' : `failed (exit ${res.exitCode})`;
+}
+
+/** Step 6: today's rollback, incident card, labels and Telegram, after a failed deploy or health check. */
+async function rollBack({ card, config, trello, telegram, proj, exec, deployEnv, changedList, kind, failures }) {
+  let rollbackNote = 'No rollbackCommand configured.';
+  if (proj.rollbackCommand) {
+    const command = proj.rollbackCommand.replace(/\{changedRepos\}/g, changedList);
+    const timeoutMs = (config.deployTimeoutMinutes || 30) * 60 * 1000;
+    const rbRes = await exec(command, getDeployCwd(proj), timeoutMs, deployEnv, logPathFor(config, card, 'rollback'));
+    rollbackNote = rbRes.ok ? 'Auto-rollback succeeded.' : `Auto-rollback failed (exit ${rbRes.exitCode}).`;
+  }
+  const what = kind === 'health' ? 'Health check failures' : 'Deploy failure';
+  const incidentList = config.trello.lists.backlog || config.trello.lists.operate;
+  await trello.addLabelToCard(card.id, 'release-failed', 'red');
+  await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
+  const incidentCard = await trello.createCard({
+    listName: incidentList,
+    name: `Incident: Staging release #${card.idShort} ${kind === 'health' ? 'failed health checks' : 'failed to deploy'}`,
+    desc: `Project: ${proj.name}\nFailures:\n- ${failures.join('\n- ')}\n\n${rollbackNote}`,
+    labels: ['incident', `project:${proj.name}`],
+  });
+  await trello.addComment(
+    card.id,
+    `**AI Agent — Staging Release Failed (#${card.idShort})**\n\n${what}: ${failures.join('; ')}\n${rollbackNote}`
+  );
+  if (telegram && telegram.isConfigured()) {
+    await telegram.notifyHumanGate({
+      card: incidentCard || card,
+      stage: 'operate',
+      project: proj.name,
+      title: `Staging Release Rolled Back (#${card.idShort})`,
+      body: `${what}:\n- ${failures.join('\n- ')}\n${rollbackNote}`,
+      hint: 'Reply "fix", "schedule", or "dismiss" to triage this incident.',
+    }).catch(() => {});
+  }
+  return { status: 'rolled-back', failures };
+}
+
+function logPathFor(config, card, name) {
+  if (!config.logDir) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  return path.join(config.logDir, 'runs', `${card.idShort}-release-${name}-${stamp}.log`);
+}
+
+/** Steps 1 to 6 of the release, with the claim held. Throws StageFailure for the failure report. */
+async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, dryRun, proj, exec, sleep }) {
+  if (!proj.deployCommand) {
+    throw new StageFailure({ failureClass: 'harness', cause: `No deployCommand configured for project '${proj.name}'` });
+  }
+
+  const preflight = await runPreflight({ config, proj, set: 'deploy', runCmd: exec });
+  if (!preflight.ok) {
+    throw new StageFailure({
+      failureClass: 'environment',
+      cause: `preflight ${preflight.failures.map((f) => f.name).join(', ')} failed`,
+      output: preflight.failures.map((f) => `${f.name}: ${f.detail}`).join('\n'),
+    });
+  }
+
+  const branchName = getStoryBranch(config, card);
+  const changed = [];
+  const open = [];
+  for (const repo of getProjectRepos(proj)) {
+    const prState = gh.getPullRequestState({ cwd: repo.repoPath, branchName, baseBranch: repo.baseBranch });
+    if (prState === 'OPEN') open.push(repo.key);
+    // A pull request closed without merging changed nothing.
+    if (prState === 'MERGED') changed.push(repo.key);
+  }
+  if (open.length > 0) return { status: 'waiting', reason: `pull requests not merged: ${open.join(', ')}` };
+  const changedList = changed.join(',');
+
+  if (dryRun) return { status: 'dry-run', changedRepos: changed };
+
+  bringClonesToBase(gh, proj);
+
+  const deployEnv = { SDLC_CHANGED_REPOS: changedList };
+  const command = proj.deployCommand.replace(/\{changedRepos\}/g, changedList);
+  const cwd = getDeployCwd(proj);
+  const timeoutMs = (config.deployTimeoutMinutes || 30) * 60 * 1000;
+  const deployLog = logPathFor(config, card, 'deploy');
+  const deployRes = await exec(command, cwd, timeoutMs, deployEnv, deployLog);
+  const rollbackArgs = { card, config, trello, telegram, proj, exec, deployEnv, changedList };
+  if (!deployRes.ok) {
+    if (deployRes.startFailed) {
+      // Nothing was deployed: no rollback, the machine is fixed first.
+      throw new StageFailure({
+        failureClass: 'environment',
+        cause: `deployCommand could not start in ${cwd}`,
+        output: tailOutput(deployRes.stderr || deployRes.stdout || ''),
+        logPath: deployRes.logPath || deployLog,
+      });
+    }
+    const text = String((deployRes.stderr || '').trim() ? deployRes.stderr : deployRes.stdout || '').trim();
+    return rollBack({ ...rollbackArgs, kind: 'deploy', failures: [`deployCommand ${commandWhy(deployRes)}: ${text.slice(-500)}`] });
+  }
+
+  const timeoutSeconds = proj.healthTimeoutSeconds === undefined ? 180 : Number(proj.healthTimeoutSeconds);
+  const healthFailures = await probeHealthChecks(proj.healthChecks || [], fetchImpl, { timeoutSeconds, sleep });
+  if (healthFailures.length > 0) {
+    return rollBack({ ...rollbackArgs, kind: 'health', failures: healthFailures });
+  }
+
+  saveReleaseState(config, proj.name, {
+    cardId: card.id,
+    idShort: card.idShort,
+    releasedAt: new Date().toISOString(),
+  });
+  await trello.addLabelToCard(card.id, 'released', 'green');
+  await trello.moveCardToList(card.id, config.trello.lists.staging);
+  await trello.addComment(card.id, `**AI Agent — Deployed to Staging (#${card.idShort})**\n\nAll health checks passed.`);
+  if (telegram && telegram.isConfigured()) {
+    await telegram.sendMessage(`🚀 [#${card.idShort}] Deployed ${proj.name} to Staging — all health checks passed.`).catch(() => {});
+  }
+  return { status: 'released' };
+}
+
+/**
+ * The release (spec 7), only with a person's `release:approved`: deploy preflight, every pull request
+ * merged, each clone fast-forwarded to its base, `deployCommand` in the `deployRepo` clone, health checks
+ * that wait. A failed deploy or health check is rolled back; any other failure is reported as the engine does.
+ */
+async function releaseApproved(args) {
+  const { card, trello, state, dryRun } = args;
+  // The engine's failure report, for a phase with no worktree and no agent.
+  const run = {
+    def: {
+      name: 'release',
+      ctx: { card, trello, state, dryRun },
+      nextOnFailure: 'Read the cause, then remove the `ai-release-failed` label to run the release again.',
+    },
+    worktrees: [],
+    roundsUsed: 0,
+  };
+
+  state.recordClaim(card.id, 'release');
+  let claimed;
+  try {
+    claimed = await trello.claimCard(card, 'release', dryRun);
+  } catch (err) {
+    state.clearClaim(card.id, 'release');
+    return { status: 'failed', failureClass: 'harness', error: `claim failed: ${err.message || err}` };
+  }
+  if (!claimed) {
+    state.clearClaim(card.id, 'release');
+    return { status: 'skipped', reason: 'already claimed or failed' };
+  }
+
+  try {
+    return await releaseClaimed(args);
+  } catch (err) {
+    const failure = err instanceof StageFailure
+      ? err
+      : new StageFailure({ failureClass: 'harness', cause: err && err.message ? err.message : String(err), output: (err && err.stack) || '' });
+    try {
+      return await reportFailure(run, failure);
+    } catch (reportErr) {
+      return { status: 'failed', failureClass: 'harness', error: reportErr.message || String(reportErr) };
+    }
+  } finally {
+    await trello.releaseClaim(card.id, 'release', dryRun).catch(() => {});
+    state.clearClaim(card.id, 'release');
+  }
+}
+
+/**
+ * Deploy stage (Staging):
+ * - Without `release-ready`: prepares release notes on the story branch with the base merged in, marks `release-ready`.
+ * - With `release-ready` and `release:approved` (added by a person only): releases to staging, see `releaseApproved`.
+ */
+async function runDeployStage({
+  card, config, trello, gh, gemini, telegram = null, fetchImpl = fetch, dryRun = false,
+  state = null, runCmd = null, sleep = realSleep,
+}) {
+  const labels = (card.labels || []).map((l) => l.name);
+  const proj = getProjectConfig(config, getCardProject(card, config.defaultProject));
+  const runnerState = state || new RunnerState({ logDir: config.logDir });
+
+  if (!labels.includes('release-ready')) {
+    return prepareRelease({ card, config, trello, gh, gemini, telegram, dryRun, state: runnerState, runCmd, proj });
+  }
+
   if (!labels.includes('release:approved')) {
     return { status: 'waiting', reason: 'waiting for release:approved label' };
   }
 
-  const claimed = await trello.claimCard(card, 'release', dryRun);
-  if (!claimed) return { status: 'skipped', reason: 'already claimed or failed' };
-
-  try {
-    if (!proj.deployCommand) {
-      throw new Error(`No deployCommand configured for project '${proj.name}'`);
-    }
-
-    if (!dryRun) {
-      const deployRes = await runShellCommand(proj.deployCommand, proj.repoPath);
-      if (!deployRes.ok) {
-        throw new Error(`Deploy command failed (exit ${deployRes.exitCode}): ${deployRes.stderr.slice(-500)}`);
-      }
-
-      const healthFailures = await probeHealthChecks(proj.healthChecks, fetchImpl);
-      if (healthFailures.length > 0) {
-        let rollbackNote = 'No rollbackCommand configured.';
-        if (proj.rollbackCommand) {
-          const rbRes = await runShellCommand(proj.rollbackCommand, proj.repoPath);
-          rollbackNote = rbRes.ok ? 'Auto-rollback succeeded.' : `Auto-rollback failed (exit ${rbRes.exitCode}).`;
-        }
-        const incidentList = config.trello.lists.backlog || config.trello.lists.operate;
-        await trello.addLabelToCard(card.id, 'release-failed', 'red');
-        await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
-        const incidentCard = await trello.createCard({
-          listName: incidentList,
-          name: `Incident: Staging release #${card.idShort} failed health checks`,
-          desc: `Project: ${proj.name}\nFailures:\n- ${healthFailures.join('\n- ')}\n\n${rollbackNote}`,
-          labels: ['incident', `project:${proj.name}`],
-        });
-        await trello.addComment(
-          card.id,
-          `**AI Agent — Staging Release Failed (#${card.idShort})**\n\nHealth check failures: ${healthFailures.join('; ')}\n${rollbackNote}`
-        );
-        if (telegram && telegram.isConfigured()) {
-          await telegram.notifyHumanGate({
-            card: incidentCard || card,
-            stage: 'operate',
-            project: proj.name,
-            title: `Staging Release Rolled Back (#${card.idShort})`,
-            body: `Health check failures:\n- ${healthFailures.join('\n- ')}\n${rollbackNote}`,
-            hint: 'Reply "fix", "schedule", or "dismiss" to triage this incident.',
-          }).catch(() => {});
-        }
-        return { status: 'rolled-back', failures: healthFailures };
-      }
-
-      saveReleaseState(config, proj.name, {
-        cardId: card.id,
-        idShort: card.idShort,
-        releasedAt: new Date().toISOString(),
-      });
-      await trello.addLabelToCard(card.id, 'released', 'green');
-      await trello.moveCardToList(card.id, config.trello.lists.staging);
-      await trello.addComment(card.id, `**AI Agent — Deployed to Staging (#${card.idShort})**\n\nAll health checks passed.`);
-      if (telegram && telegram.isConfigured()) {
-        await telegram.sendMessage(`🚀 [#${card.idShort}] Deployed ${proj.name} to Staging — all health checks passed.`).catch(() => {});
-      }
-    }
-
-    return { status: 'released' };
-  } catch (err) {
-    if (!dryRun) {
-      await trello.addLabelToCard(card.id, 'release-failed', 'red').catch(() => {});
-      await trello.addLabelToCard(card.id, 'ai-release-failed', 'red').catch(() => {});
-      await trello.addComment(card.id, `**AI Agent — Release Error**\n\n${err.message}`).catch(() => {});
-    }
-    return { status: 'failed', error: err.message };
-  } finally {
-    await trello.releaseClaim(card.id, 'release', dryRun).catch(() => {});
-  }
+  return releaseApproved({
+    card, config, trello, gh, telegram, fetchImpl, dryRun, proj, sleep,
+    state: runnerState,
+    exec: runCmd || runShellCommand,
+  });
 }
 
 module.exports = {
   runDeployStage,
   probeHealthChecks,
+  getDeployCwd,
   getReleaseStatePath,
   saveReleaseState,
 };

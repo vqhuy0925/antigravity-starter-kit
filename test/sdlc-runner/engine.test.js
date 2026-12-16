@@ -9,7 +9,8 @@ const { GitHubClient } = require('../../tools/sdlc-runner/lib/github');
 const { loadConfig } = require('../../tools/sdlc-runner/lib/config');
 const { RunnerState } = require('../../tools/sdlc-runner/lib/claims');
 const { readCardEvents } = require('../../tools/sdlc-runner/lib/events');
-const { runStage } = require('../../tools/sdlc-runner/lib/stage-engine');
+const { runStage, reportFailure } = require('../../tools/sdlc-runner/lib/stage-engine');
+const { StageFailure } = require('../../tools/sdlc-runner/lib/failure');
 
 const BRANCH = 'sdlc/7-x';
 
@@ -764,4 +765,20 @@ test('repair has a prompt and may write like build', () => {
   const { isPathAllowedForStage } = require('../../tools/sdlc-runner/lib/rails');
   assert.strictEqual(STAGE_PROMPTS.repair, 'Follow .define/skill/SKILL.md to repair the failure described in .define/failure.md.');
   assert.strictEqual(isPathAllowedForStage('src/a.js', 'repair', {}), true);
+});
+
+test('reportFailure reports for a run that runStage did not create', async () => {
+  const trello = fakeTrello();
+  const state = new RunnerState({ logDir: makeTempDir() });
+  const card = { id: 'card-7', idShort: 7, name: 'x', labels: [] };
+  const run = { def: { name: 'release', ctx: { card, trello, state, dryRun: false }, nextOnFailure: 'n' }, worktrees: [], roundsUsed: 0 };
+  const result = await reportFailure(run, new StageFailure({ failureClass: 'environment', cause: 'preflight deploy: registry failed', output: 'denied' }));
+  assert.deepStrictEqual(result, { status: 'blocked', failureClass: 'environment', error: 'preflight deploy: registry failed' });
+  assert.deepStrictEqual(trello.calls.filter((c) => c[0] === 'addLabelToCard').map((c) => c[2]), ['ai-blocked:env']);
+  const posted = trello.calls.filter((c) => c[0] === 'addComment').map((c) => c[2]);
+  assert.strictEqual(posted.length, 1);
+  assert.match(posted[0], /^\*\*AI Agent — Release failed \(#7\): environment\*\*/);
+  assert.match(posted[0], /Cause: preflight deploy: registry failed/);
+  assert.doesNotMatch(posted[0], /Worktree kept|Tried:/);
+  assert.strictEqual(state.getBlocked(card.id).stage, 'release');
 });

@@ -716,3 +716,320 @@ test('verify: with autoMerge each specialist votes read-only on the final tree',
   const create = t.ghCalls.find((a) => a[0] === 'pr' && a[1] === 'create');
   assert.strictEqual(create[create.indexOf('--label') + 1], 'route:agent');
 });
+
+// ---- Deploy ---------------------------------------------------------------------------------
+
+const { runDeployStage, probeHealthChecks } = require('../../tools/sdlc-runner/stages/deploy');
+
+test('probeHealthChecks waits for the app to come up', async () => {
+  let n = 0;
+  const fetchImpl = async () => ({ ok: ++n >= 3, status: 503 });
+  const slept = [];
+  const failures = await probeHealthChecks([{ url: 'http://x/health' }], fetchImpl, { timeoutSeconds: 180, intervalSeconds: 10, sleep: async (ms) => slept.push(ms) });
+  assert.deepStrictEqual(failures, []);
+  assert.deepStrictEqual(slept, [10000, 10000]);
+});
+
+test('probeHealthChecks gives up after the timeout', async () => {
+  const slept = [];
+  const failures = await probeHealthChecks([{ url: 'http://x/health' }], async () => ({ ok: false, status: 503 }), {
+    timeoutSeconds: 30, intervalSeconds: 10, sleep: async (ms) => slept.push(ms),
+  });
+  assert.deepStrictEqual(failures, ['http://x/health returned 503']);
+  assert.deepStrictEqual(slept, [10000, 10000, 10000]);
+});
+
+test('probeHealthChecks counts a probe that throws as red and tries again', async () => {
+  let n = 0;
+  const fetchImpl = async () => {
+    if (++n === 1) throw new Error('fetch failed');
+    return { ok: true, status: 200 };
+  };
+  const slept = [];
+  const failures = await probeHealthChecks(['http://x/health'], fetchImpl, { timeoutSeconds: 180, intervalSeconds: 10, sleep: async (ms) => slept.push(ms) });
+  assert.deepStrictEqual(failures, []);
+  assert.deepStrictEqual(slept, [10000]);
+});
+
+test('probeHealthChecks with timeoutSeconds 0 probes once', async () => {
+  const slept = [];
+  const failures = await probeHealthChecks(['http://x/health'], async () => {
+    throw new Error('fetch failed');
+  }, { sleep: async (ms) => slept.push(ms) });
+  assert.deepStrictEqual(failures, ['http://x/health error: fetch failed']);
+  assert.deepStrictEqual(slept, []);
+});
+
+/**
+ * A card on real git fixtures, one per key of `repoKeys`, ready for Deploy. `deployCommand`
+ * 'deploy.sh {changedRepos}', `rollbackCommand` 'rollback.sh', one health check. Every command run
+ * goes to `t.commands` as { command, cwd, env, timeoutMs }; `red` names the commands that fail.
+ * `prStates[key]` is the state `gh pr list` reports for that repository (none: no pull request).
+ */
+function makeDeployStory({
+  repoKeys = ['a'], project = {}, prStates = {}, cardLabels = ['release-ready', 'release:approved'],
+  red = [], health = async () => ({ ok: true, status: 200 }), dryRun = false,
+} = {}) {
+  const root = makeTempDir();
+  const fixtures = {};
+  const repos = {};
+  for (const key of repoKeys) {
+    fixtures[key] = makeGitFixture();
+    repos[key] = { repoPath: fixtures[key].repoPath };
+  }
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    worktreeRoot: path.join(root, 'worktrees'),
+    logDir: path.join(root, 'logs'),
+    releaseRoot: path.join(root, 'releases'),
+    branchPrefix: 'sdlc/',
+    harnessVersion: 'test',
+    runBy: 'tester',
+    projects: {
+      'acme-app': {
+        repos,
+        deployRepo: repoKeys[0],
+        baseBranch: 'main',
+        docsDir: 'docs/stories',
+        deployCommand: 'deploy.sh {changedRepos}',
+        rollbackCommand: 'rollback.sh',
+        healthChecks: [{ url: 'http://staging.invalid/health' }],
+        ...project,
+      },
+    },
+  }));
+  const config = loadConfig(configPath);
+  const card = { id: 'card-7', idShort: 7, name: 'Add login', labels: cardLabels.map((name) => ({ name })) };
+  const branchName = getStoryBranch(config, card);
+  const commands = [];
+  const runCmd = async (command, cwd, timeoutMs, env, logPath) => {
+    commands.push({ command, cwd, env, timeoutMs });
+    const failed = red.some((r) => command.startsWith(r));
+    return { ok: !failed, exitCode: failed ? 1 : 0, stdout: failed ? `${command} said no` : 'done', stderr: '', logPath };
+  };
+  const ghCalls = [];
+  const execFn = (bin, args, opts) => {
+    if (bin !== 'gh') return defaultExec(bin, args, opts);
+    ghCalls.push({ args, cwd: opts.cwd });
+    const key = repoKeys.find((k) => path.resolve(fixtures[k].repoPath) === path.resolve(opts.cwd));
+    const state = prStates[key];
+    return { status: 0, stdout: state ? JSON.stringify([{ state, number: 1, url: `https://github.example/${key}/pull/1` }]) : '[]', stderr: '' };
+  };
+  const trello = fakeTrello();
+  const state = new RunnerState({ logDir: config.logDir });
+  const slept = [];
+  const args = {
+    card, config, trello, gh: new GitHubClient({ execFn }), gemini: fakeAgent([]), telegram: null, dryRun, state, runCmd,
+    fetchImpl: health, sleep: async (ms) => slept.push(ms),
+  };
+  return { root, fixtures, config, trello, card, branchName, commands, ghCalls, state, args, slept };
+}
+
+const deploys = (t) => t.commands.filter((c) => c.command.startsWith('deploy.sh'));
+
+test('release: red deployPreflight blocks and does not deploy', async () => {
+  const t = makeDeployStory({ project: { deployPreflight: [{ name: 'registry', command: 'docker login --check' }] }, red: ['docker login'] });
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.failureClass, 'environment');
+  assert.ok(labels(t).includes('ai-blocked:env'));
+  assert.deepStrictEqual(deploys(t), []);
+  assert.match(comments(t)[0], /deploy: registry/);
+  assert.strictEqual(t.state.getBlocked(t.card.id).label, 'ai-blocked:env');
+  assert.ok(t.trello.calls.some((c) => c[0] === 'releaseClaim' && c[2] === 'release'));
+});
+
+test('release: waits while a pull request is open', async () => {
+  const t = makeDeployStory({ repoKeys: ['a', 'b'], prStates: { a: 'MERGED', b: 'OPEN' } });
+  const result = await runDeployStage(t.args);
+  assert.deepStrictEqual(result, { status: 'waiting', reason: 'pull requests not merged: b' });
+  assert.deepStrictEqual(labels(t), []);
+  assert.deepStrictEqual(deploys(t), []);
+  assert.ok(t.trello.calls.some((c) => c[0] === 'releaseClaim' && c[2] === 'release'));
+});
+
+test('release: deploys in deployRepo with the changed repositories', async () => {
+  const t = makeDeployStory({ repoKeys: ['a', 'b', 'c'], prStates: { a: 'MERGED', b: 'MERGED' } });
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'released', JSON.stringify(result));
+  const runs = deploys(t);
+  assert.strictEqual(runs.length, 1);
+  assert.strictEqual(runs[0].command, 'deploy.sh a,b');
+  assert.strictEqual(runs[0].cwd, t.config.projects['acme-app'].repos.a.repoPath);
+  assert.strictEqual(runs[0].env.SDLC_CHANGED_REPOS, 'a,b');
+  assert.strictEqual(runs[0].timeoutMs, 30 * 60 * 1000);
+  assert.ok(labels(t).includes('released'));
+  assert.ok(!labels(t).includes('ai-release-failed'));
+  assert.strictEqual(t.trello.calls.find((c) => c[0] === 'moveCardToList')[2], t.config.trello.lists.staging);
+});
+
+test('release: a closed pull request is not a changed repository', async () => {
+  const t = makeDeployStory({ repoKeys: ['a', 'b'], prStates: { a: 'CLOSED', b: 'MERGED' } });
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'released', JSON.stringify(result));
+  assert.strictEqual(deploys(t)[0].command, 'deploy.sh b');
+  assert.strictEqual(deploys(t)[0].env.SDLC_CHANGED_REPOS, 'b');
+});
+
+test('release: without any pull request the placeholder is empty and the deploy runs', async () => {
+  const t = makeDeployStory();
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'released', JSON.stringify(result));
+  assert.strictEqual(deploys(t)[0].command, 'deploy.sh ');
+  assert.strictEqual(deploys(t)[0].env.SDLC_CHANGED_REPOS, '');
+});
+
+test('release: clones are fast-forwarded to the base before deploying', async () => {
+  const t = makeDeployStory({ prStates: { a: 'MERGED' } });
+  const other = path.join(t.root, 'other');
+  git(['clone', t.fixtures.a.originPath, other], t.root);
+  write(other, 'merged.txt', 'the story\n');
+  git(['add', 'merged.txt'], other);
+  git(['commit', '-m', 'merge story'], other);
+  git(['push', 'origin', 'main'], other);
+  git(['checkout', '-b', 'elsewhere'], t.fixtures.a.repoPath);
+  let headAtDeploy = null;
+  const inner = t.args.runCmd;
+  t.args.runCmd = async (command, cwd, ...rest) => {
+    if (command.startsWith('deploy.sh')) headAtDeploy = git(['rev-parse', 'HEAD'], cwd).trim();
+    return inner(command, cwd, ...rest);
+  };
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'released', JSON.stringify(result));
+  const originMain = git(['rev-parse', 'main'], t.fixtures.a.originPath).trim();
+  assert.strictEqual(headAtDeploy, originMain);
+  assert.strictEqual(git(['rev-parse', 'HEAD'], t.fixtures.a.repoPath).trim(), originMain);
+  assert.strictEqual(git(['branch', '--show-current'], t.fixtures.a.repoPath).trim(), 'main');
+});
+
+test('release: a clone with local changes is class environment and nothing is deployed or discarded', async () => {
+  const t = makeDeployStory({ repoKeys: ['a', 'b'] });
+  write(t.fixtures.b.repoPath, 'README.md', 'edited by hand\n');
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.failureClass, 'environment');
+  assert.match(result.error, /\bb\b/);
+  assert.ok(labels(t).includes('ai-blocked:env'));
+  assert.deepStrictEqual(deploys(t), []);
+  assert.strictEqual(fs.readFileSync(path.join(t.fixtures.b.repoPath, 'README.md'), 'utf8'), 'edited by hand\n');
+});
+
+test('release: health red twice then green inside the timeout is released', async () => {
+  let n = 0;
+  const t = makeDeployStory({ health: async () => ({ ok: ++n >= 3, status: 503 }) });
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'released', JSON.stringify(result));
+  assert.deepStrictEqual(t.slept, [10000, 10000]);
+  assert.ok(!t.commands.some((c) => c.command === 'rollback.sh'));
+});
+
+test('release: a red health check after the timeout rolls back in deployRepo', async () => {
+  const t = makeDeployStory({
+    repoKeys: ['a', 'b'],
+    project: { deployRepo: 'b', healthTimeoutSeconds: 20 },
+    health: async () => {
+      throw new Error('fetch failed');
+    },
+  });
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'rolled-back');
+  assert.deepStrictEqual(t.slept, [10000, 10000]);
+  const rollback = t.commands.find((c) => c.command === 'rollback.sh');
+  assert.ok(rollback);
+  assert.strictEqual(rollback.cwd, t.config.projects['acme-app'].repos.b.repoPath);
+  assert.ok(labels(t).includes('release-failed'));
+  assert.ok(labels(t).includes('ai-release-failed'));
+  const created = t.trello.calls.filter((c) => c[0] === 'createCard');
+  assert.strictEqual(created.length, 1);
+  assert.match(created[0][1].name, /Incident: Staging release #7 failed health checks/);
+  assert.deepStrictEqual(created[0][1].labels, ['incident', 'project:acme-app']);
+});
+
+test('release: a failed deploy command rolls back too', async () => {
+  const t = makeDeployStory({ red: ['deploy.sh'] });
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'rolled-back');
+  assert.ok(t.commands.some((c) => c.command === 'rollback.sh'));
+  assert.deepStrictEqual(t.slept, [], 'no health check after a failed deploy');
+  assert.strictEqual(t.trello.calls.filter((c) => c[0] === 'createCard').length, 1);
+});
+
+test('release: dryRun deploys nothing and writes nothing', async () => {
+  const t = makeDeployStory({ dryRun: true });
+  const before = git(['rev-parse', 'HEAD'], t.fixtures.a.repoPath);
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'dry-run');
+  assert.deepStrictEqual(deploys(t), []);
+  assert.deepStrictEqual(labels(t), []);
+  assert.deepStrictEqual(comments(t), []);
+  assert.strictEqual(git(['rev-parse', 'HEAD'], t.fixtures.a.repoPath), before);
+});
+
+/** Push the story branch with `storyFiles` in `key`, then move origin/main on with `baseFiles`. */
+function seedDeployStory(t, key, storyFiles, baseFiles = null) {
+  const r = t.fixtures[key].repoPath;
+  git(['checkout', '-b', t.branchName], r);
+  for (const [rel, content] of Object.entries(storyFiles)) write(r, rel, content);
+  git(['add', '-A'], r);
+  git(['commit', '-m', 'story'], r);
+  git(['push', 'origin', t.branchName], r);
+  git(['checkout', 'main'], r);
+  if (baseFiles) {
+    for (const [rel, content] of Object.entries(baseFiles)) write(r, rel, content);
+    git(['add', '-A'], r);
+    git(['commit', '-m', 'base moved on'], r);
+    git(['push', 'origin', 'main'], r);
+  }
+}
+
+test('prepare: runs on the story branch over every repository', async () => {
+  const t = makeDeployStory({ repoKeys: ['a', 'b'], cardLabels: [] });
+  seedDeployStory(t, 'a', { 'src/story.js': 'story' }, { 'src/base.js': 'base' });
+  const storyTip = git(['rev-parse', t.branchName], t.fixtures.a.originPath);
+  let seen = null;
+  t.args.gemini = fakeAgent([async (a) => {
+    seen = {
+      story: read(a.worktreePath, 'a/src/story.js'),
+      base: read(a.worktreePath, 'a/src/base.js'),
+      b: read(a.worktreePath, 'b/README.md') !== null,
+    };
+    write(a.worktreePath, 'a/src/story.js', 'changed by the agent');
+    return writes({ '.define/release-notes.md': 'Login for everyone.' })(a);
+  }]);
+  const result = await runDeployStage(t.args);
+  assert.deepStrictEqual(result, { status: 'release-ready' });
+  assert.deepStrictEqual(seen, { story: 'story', base: 'base', b: true });
+  assert.deepStrictEqual(t.args.gemini.calls.map((c) => c.stage), ['deploy']);
+  assert.ok(labels(t).includes('release-ready'));
+  const ready = comments(t).find((c) => c.startsWith('**AI Agent — Staging Release Ready (#7)**'));
+  assert.match(ready, /Login for everyone\./);
+  assert.doesNotMatch(ready, /Not merged with the base/);
+  assert.strictEqual(git(['rev-parse', t.branchName], t.fixtures.a.originPath), storyTip, 'nothing pushed');
+  assert.ok(t.trello.calls.some((c) => c[0] === 'releaseClaim' && c[2] === 'deploy'));
+  assert.deepStrictEqual(deploys(t), []);
+});
+
+test('prepare: a repository whose base conflicts is skipped, aborted and named', async () => {
+  const t = makeDeployStory({ cardLabels: [] });
+  seedDeployStory(t, 'a', { 'README.md': 'story\n' }, { 'README.md': 'base\n' });
+  let seen = null;
+  t.args.gemini = fakeAgent([async (a) => {
+    seen = {
+      readme: read(a.worktreePath, 'a/README.md').trim(),
+      merging: fs.existsSync(path.join(t.fixtures.a.repoPath, '.git', 'worktrees', 'a', 'MERGE_HEAD')),
+    };
+    return writes({ '.define/release-notes.md': 'Notes.' })(a);
+  }]);
+  const result = await runDeployStage(t.args);
+  assert.deepStrictEqual(result, { status: 'release-ready' });
+  assert.deepStrictEqual(seen, { readme: 'story', merging: false });
+  const ready = comments(t).find((c) => c.startsWith('**AI Agent — Staging Release Ready (#7)**'));
+  assert.match(ready, /Not merged with the base for these notes \(conflict\): a/);
+});
+
+test('release: without release:approved nothing runs', async () => {
+  const t = makeDeployStory({ cardLabels: ['release-ready'] });
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'waiting');
+  assert.deepStrictEqual(t.commands, []);
+  assert.deepStrictEqual(t.trello.calls, []);
+});

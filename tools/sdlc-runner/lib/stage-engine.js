@@ -697,7 +697,8 @@ function failureLabel(stageName, failureClass) {
 
 function buildComment(run, failure) {
   const { def } = run;
-  const p = priv(run);
+  // A run the engine did not create (the release phase of Deploy) has no private state.
+  const p = priv(run) || {};
   const defaultNext = failure.failureClass === 'environment' ? NEXT_ENVIRONMENT
     : failure.failureClass === 'base-red' ? NEXT_BASE_RED
       : def.nextOnFailure;

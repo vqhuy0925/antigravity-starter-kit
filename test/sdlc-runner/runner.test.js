@@ -15,6 +15,7 @@ const { isPathAllowedForStage, verifyWorktreeRails, commitAsAiAgent } = require(
 const { evaluatePlanEscalation } = require('../../tools/sdlc-runner/lib/policy');
 const { evaluateRouteDecision } = require('../../tools/sdlc-runner/lib/route');
 const { runDeployStage } = require('../../tools/sdlc-runner/stages/deploy');
+const { RunnerState } = require('../../tools/sdlc-runner/lib/claims');
 const { runOperateProbes, probeLogChecks } = require('../../tools/sdlc-runner/stages/operate');
 const { slugifyTitle, getWorkspaceDocsDir, verifyProjectRails, bridgeWorkspaceContext, isUiFile, collectEvidenceScreenshots } = require('../../tools/sdlc-runner/stages/common');
 const { pollOnce } = require('../../tools/sdlc-runner/cli');
@@ -388,17 +389,29 @@ test('runDeployStage auto-rolls back and creates Incident card when staging heal
     },
   };
 
+  // No real deploy command, git or network: the clone sync, the commands and the wait are faked.
+  const commands = [];
   const res = await runDeployStage({
     card: { id: 'c1', idShort: 42, name: 'Add appointment reminder', labels: [{ name: 'release-ready' }, { name: 'release:approved' }] },
     config,
     trello: mockTrello,
-    gh: {},
+    gh: { getPullRequestState: () => null, git: () => '' },
     gemini: {},
     fetchImpl: async () => ({ ok: false, status: 503 }),
     dryRun: false,
+    state: new RunnerState({ logDir: path.join(dir, 'logs') }),
+    runCmd: async (command, cwd) => {
+      commands.push({ command, cwd });
+      return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+    },
+    sleep: async () => {},
   });
 
   assert.strictEqual(res.status, 'rolled-back');
+  assert.deepStrictEqual(commands, [
+    { command: 'node -e "process.exit(0)"', cwd: dir },
+    { command: 'node -e "process.exit(0)"', cwd: dir },
+  ]);
   assert.ok(addedLabels.includes('release-failed'));
   assert.ok(addedLabels.includes('ai-release-failed'));
   assert.strictEqual(createdCards.length, 1);
