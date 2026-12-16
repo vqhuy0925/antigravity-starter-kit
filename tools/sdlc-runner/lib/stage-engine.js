@@ -48,6 +48,8 @@ function createRun(def) {
     roundsUsed: 0,
     checkpoints: [],
     restored: [],
+    /** Protected paths an agent step changed outside repair rounds (allowed, listed: spec 3.6). */
+    protectedChanged: [],
     data: {},
     def,
     /** A log file under `<logDir>/runs/` for a gate or command of this stage. */
@@ -56,9 +58,25 @@ function createRun(def) {
       const safe = String(name).replace(/[^A-Za-z0-9._-]+/g, '-');
       return path.join(config.logDir, 'runs', `${card.idShort}-${def.name}-${safe}-${stamp}.log`);
     },
+    /** The environment of every gate command (spec 4.3), and the evidence directory it names (created). */
+    gateEnv() {
+      const evidenceDir = path.join(run.worktreePath, '.define', 'evidence');
+      fs.mkdirSync(evidenceDir, { recursive: true });
+      return {
+        evidenceDir,
+        env: { CI: '1', SDLC_CARD: String(card.idShort), SDLC_STORY_SLUG: String(def.storySlug), SDLC_EVIDENCE_DIR: evidenceDir },
+      };
+    },
+    /** A read-only agent run from a runner step: whatever it changed outside `.define/` is restored. */
+    readOnlyAgent(step) {
+      return runAgentStep(run, { ...step, type: 'agent', readOnly: true });
+    },
   };
   // pending: { snap, stage } of agent work not judged or committed yet; salvage: 'committed' | 'kept'.
-  internals.set(run, { worktreesAttempted: false, keepWorktree: false, pushError: null, pending: null, salvage: null });
+  // budget: { max, used } repair rounds of the current segment; segmentStart: first step of that segment.
+  internals.set(run, {
+    worktreesAttempted: false, keepWorktree: false, pushError: null, pending: null, salvage: null, budget: null, segmentStart: 0,
+  });
   return run;
 }
 
@@ -302,9 +320,22 @@ async function runAgentStep(run, step) {
     logEvent(run, step.name, 'rails-red', startedAt, res.logPath);
     return railsFailure(rails, snap);
   }
+  // Judged before the checkpoint: a deleted test file is recognised while it is still tracked.
+  const touched = protectedChanges(run, changed);
   const message = step.commitMessage || `wip(${def.proj.name}): ${def.name} checkpoint for #${card.idShort}`;
   checkpoint(run, changed, message, step.stage);
   priv(run).pending = null;
+  if (step.countsAsRepair && touched.length > 0) {
+    logEvent(run, step.name, 'needs-human', startedAt, res.logPath);
+    throw new StageFailure({
+      failureClass: 'needs-human',
+      cause: `${step.name} changed what the gates depend on: ${touched.map(describeTouched).join(', ')}`,
+      logPath: res.logPath || null,
+    });
+  }
+  for (const t of touched) {
+    if (t.kind === 'protected' && !run.protectedChanged.includes(t.path)) run.protectedChanged.push(t.path);
+  }
   logEvent(run, step.name, 'ok', startedAt, res.logPath);
   return null;
 }
@@ -315,24 +346,34 @@ function findRepo(run, key) {
 }
 
 /**
- * A gate step. Tracked files it dirtied are put back. Returns a red gate, or null when green.
- * A command that cannot start is class environment; a red the base branch shares is class base-red.
+ * A gate step. Tracked files it dirtied are put back, unless the step `keepsTree` (a merge: what it
+ * left is the state the repair round starts from, and its snapshot is taken after it).
+ * Returns a red gate, or null when green or skipped. A command that cannot start is class
+ * environment; `needsHuman` is class needs-human at once; a red the base branch shares is base-red.
  */
 async function runGate(run, step) {
   const { def } = run;
   const { gh, config, card } = def.ctx;
   const startedAt = now(run);
-  const before = captureTree(run);
+  if (step.skipIf && step.skipIf(run)) {
+    logEvent(run, step.name, 'skipped', startedAt);
+    return null;
+  }
+  const before = step.keepsTree ? null : captureTree(run);
   let res;
   try {
     res = (await step.run(run)) || {};
   } finally {
-    restoreTo(run, before, changesSince(run, before), { trackedOnly: true });
+    if (before) restoreTo(run, before, changesSince(run, before), { trackedOnly: true });
   }
   const logPath = res.logPath || null;
   if (res.ok) {
     logEvent(run, step.name, 'green', startedAt, logPath);
     return null;
+  }
+  if (res.needsHuman) {
+    logEvent(run, step.name, 'needs-human', startedAt, logPath);
+    throw new StageFailure({ failureClass: 'needs-human', cause: `${step.name}: ${res.cause || 'red'}`, output: res.output || '', logPath });
   }
   if (res.startFailed) {
     logEvent(run, step.name, 'start-failed', startedAt, logPath);
@@ -369,7 +410,15 @@ async function runGate(run, step) {
     }
   }
   logEvent(run, step.name, 'red', startedAt, logPath);
-  return { gate: step.name, cause: res.cause || 'red', output: res.output || '', logPath, repo: res.repo, command: res.command };
+  return {
+    gate: step.name,
+    cause: res.cause || 'red',
+    output: res.output || '',
+    logPath,
+    repo: res.repo,
+    command: res.command,
+    afterRepair: typeof res.afterRepair === 'function' ? res.afterRepair : null,
+  };
 }
 
 /**
@@ -384,20 +433,27 @@ function repairedStep(steps, redIndex) {
   return null;
 }
 
-/** Protected paths changed, and test files deleted, by a repair round. */
+/**
+ * Protected paths changed, and test files deleted, in `changedByRepo`: [{ path, kind }] with the path
+ * as the stage comment shows it and kind 'protected' or 'test-deleted'.
+ */
 function protectedChanges(run, changedByRepo) {
   const { gh } = run.def.ctx;
   const found = [];
   for (const wt of run.worktrees) {
     for (const file of changedByRepo[wt.key] || []) {
       if (matchesAny(file, wt.protectedPaths || [])) {
-        found.push(`${displayPath(wt, file)} (protected path)`);
+        found.push({ path: displayPath(wt, file), kind: 'protected' });
       } else if (isTestFile(file) && !fs.existsSync(path.join(wt.wtPath, file)) && isTracked(gh, wt, file)) {
-        found.push(`${displayPath(wt, file)} (test file deleted)`);
+        found.push({ path: displayPath(wt, file), kind: 'test-deleted' });
       }
     }
   }
   return found;
+}
+
+function describeTouched(t) {
+  return `${t.path} (${t.kind === 'protected' ? 'protected path' : 'test file deleted'})`;
 }
 
 function failureText(red) {
@@ -424,32 +480,46 @@ function repairContext(run) {
   };
 }
 
-/** Run every gate step up to and including `redIndex` again. The first red one, or null. */
-async function rerunGates(run, redIndex) {
+/**
+ * Run the gate steps of the current segment (from the last step that set `repairBudget`) up to and
+ * including `redIndex` again, except `skipIndex`. The first red one (with its `index`), or null.
+ */
+async function rerunGates(run, redIndex, skipIndex = -1) {
   const steps = run.def.steps;
-  for (let i = 0; i <= redIndex; i++) {
-    if (steps[i].type !== 'gate') continue;
+  for (let i = priv(run).segmentStart; i <= redIndex; i++) {
+    if (steps[i].type !== 'gate' || i === skipIndex) continue;
     const red = await runGate(run, steps[i]);
-    if (red) return red;
+    if (red) return { ...red, index: i };
   }
   return null;
+}
+
+/** The repair rounds of the current segment: the stage's `maxRepairRounds` until a step sets `repairBudget`. */
+function currentBudget(run) {
+  const p = priv(run);
+  if (!p.budget) p.budget = { max: getRepairRounds(run.def.ctx.config, run.def.name), used: 0 };
+  return p.budget;
 }
 
 /**
  * Repair rounds for the red gate at `redIndex`, until every gate up to it is green or the rounds
  * are used. Throws StageFailure (needs-human, story-red, agent, environment, base-red) otherwise.
+ * A red gate with `afterRepair` (a conflicted merge) is finished by that function after a round,
+ * instead of being run again; until it says ok, what the rounds changed stays uncommitted.
  */
 async function repairGate(run, redIndex, failure) {
   const { def } = run;
-  const { config, card } = def.ctx;
-  const maxRounds = getRepairRounds(config, def.name);
+  const { card } = def.ctx;
+  const budget = currentBudget(run);
   const repaired = repairedStep(def.steps, redIndex);
   const railsStage = repaired ? repaired.stage : 'repair';
-  let current = failure;
-  // Changes not committed yet (a red rails gate) are judged again from where they started.
+  let current = { index: redIndex, ...failure };
+  // Changes not committed yet (a red rails gate, an unfinished merge) are judged again from where they started.
   let base = failure.uncommitted || null;
+  let finishing = current.afterRepair ? current : null;
 
-  while (run.roundsUsed < maxRounds) {
+  while (budget.used < budget.max) {
+    budget.used += 1;
     run.roundsUsed += 1;
     const n = run.roundsUsed;
     const name = `repair-${n}`;
@@ -473,18 +543,35 @@ async function repairGate(run, redIndex, failure) {
     }
     base = null;
     const touched = protectedChanges(run, changed);
-    checkpoint(run, changed, `wip(${def.proj.name}): ${def.name} repair ${n} for #${card.idShort}`, railsStage);
+    const message = `wip(${def.proj.name}): ${def.name} repair ${n} for #${card.idShort}`;
+    let finished = null;
+    if (finishing) {
+      finished = (await finishing.afterRepair(run, changed)) || {};
+      // Only a finished gate leaves a tree that can be committed (an open merge cannot be).
+      if (finished.ok) checkpoint(run, changesSince(run, snap), message, railsStage);
+    } else {
+      checkpoint(run, changed, message, railsStage);
+    }
     priv(run).pending = null;
     if (touched.length > 0) {
       logEvent(run, name, 'needs-human', startedAt, res.logPath);
       throw new StageFailure({
         failureClass: 'needs-human',
-        cause: `repair round ${n} changed what the gate depends on: ${touched.join(', ')}`,
+        cause: `repair round ${n} changed what the gate depends on: ${touched.map(describeTouched).join(', ')}`,
         output: current.output,
         logPath: current.logPath,
       });
     }
-    current = await rerunGates(run, redIndex);
+    if (finished && !finished.ok) {
+      current = { ...finishing, cause: finished.cause || 'still red', output: finished.output || '', logPath: null };
+      base = snap;
+      logEvent(run, name, 'red', startedAt, res.logPath);
+      continue;
+    }
+    const skip = finishing ? finishing.index : -1;
+    finishing = null;
+    current = await rerunGates(run, redIndex, skip);
+    if (current && current.afterRepair) finishing = current;
     logEvent(run, name, current ? 'red' : 'green', startedAt, res.logPath);
     if (!current) {
       fs.rmSync(path.join(run.worktreePath, '.define', 'failure.md'), { force: true });
@@ -506,6 +593,11 @@ async function runSteps(run) {
   const steps = run.def.steps;
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
+    if (step.repairBudget !== undefined) {
+      // A new segment: the red gates from here on share these rounds, counted from zero.
+      priv(run).budget = { max: Number(step.repairBudget), used: 0 };
+      priv(run).segmentStart = i;
+    }
     if (step.type === 'runner') {
       const startedAt = now(run);
       const res = await step.run(run);
@@ -564,6 +656,27 @@ function salvagePartialWork(run) {
     if (run.checkpoints.length > before) p.salvage = 'committed';
   } catch (_) {
     keep();
+  }
+}
+
+/**
+ * A stage that fails never leaves a merge in progress: it could not be committed, pushed or resumed.
+ * Runs before the salvage, whose checkpoint would otherwise commit half a merge. An abort that fails
+ * keeps the worktree.
+ */
+function abortMerges(run) {
+  const { gh } = run.def.ctx;
+  for (const wt of run.worktrees) {
+    try {
+      gh.git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], wt.wtPath);
+    } catch (_) {
+      continue;
+    }
+    try {
+      gh.git(['merge', '--abort'], wt.wtPath);
+    } catch (_) {
+      priv(run).keepWorktree = true;
+    }
   }
 }
 
@@ -673,6 +786,7 @@ async function execute(run) {
     stop = await runSteps(run);
   } catch (err) {
     failure = toFailure(err);
+    abortMerges(run);
     salvagePartialWork(run);
   }
 

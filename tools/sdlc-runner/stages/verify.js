@@ -4,8 +4,11 @@ const fs = require('fs');
 const path = require('path');
 const { getCardProject } = require('../lib/trello');
 const { getProjectConfig, getStageModel } = require('../lib/config');
-const { prepareStageWorkspace } = require('../lib/gemini');
 const { evaluateRouteDecision } = require('../lib/route');
+const { RunnerState } = require('../lib/claims');
+const { runStage } = require('../lib/stage-engine');
+const { matchesAny, commitWithAiIdentity } = require('../lib/rails');
+const { tailOutput } = require('../lib/failure');
 const {
   getStoryBranch,
   getStoryFolderName,
@@ -14,15 +17,15 @@ const {
   runShellCommand,
   isUiFile,
   collectEvidenceScreenshots,
-  resolveSkillDir,
   getWorkspaceDocsDir,
   getReposContext,
-  createProjectWorktrees,
-  removeProjectWorktrees,
-  verifyProjectRails,
-  commitAndPushWorktrees,
   countCommitsAhead,
 } = require('./common');
+
+const ROUTE_ASPECTS = ['spec', 'security', 'scope', 'ux'];
+const AI_IDENTITY = ['-c', 'user.name=AI Agent', '-c', 'user.email=ai-agent@noreply.local'];
+// The lines git writes around a conflict: `<<<<<<< ours`, `=======`, `>>>>>>> theirs`.
+const CONFLICT_MARKER = /^(?:<<<<<<<|>>>>>>>)(?: |\r?$)|^=======\r?$/m;
 
 /** Upload verification report and any `.define/evidence/*` files to the Trello card. */
 async function uploadVerifyEvidence({ trello, card, worktreePath, prUrls, route, diffStat }) {
@@ -65,204 +68,315 @@ async function uploadVerifyEvidence({ trello, card, worktreePath, prUrls, route,
   return uploaded;
 }
 
-/**
- * Verify stage: Built -> Independent Review -> (1 Fix round if serious findings) -> 4-Specialist Route -> GitHub PR(s) + Evidence -> Ready to Test/Verified.
- */
-async function runVerifyStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false }) {
-  const claimed = await trello.claimCard(card, 'verify', dryRun);
-  if (!claimed) return { status: 'skipped', reason: 'already claimed or failed' };
+function hasLabel(card, name) {
+  return (card.labels || []).some((l) => l.name === name);
+}
 
-  const projectName = getCardProject(card, config.defaultProject);
-  const proj = getProjectConfig(config, projectName);
+function displayPath(wt, file) {
+  return wt.relDir ? `${wt.relDir}/${file}` : file;
+}
+
+/** Paths git prints NUL-separated, as they are on disk. */
+function gitPaths(gh, wt, args) {
+  return gh.git(['-c', 'core.quotepath=off', ...args, '-z'], wt.wtPath).split('\0').filter(Boolean);
+}
+
+function unmergedPaths(gh, wt) {
+  return gitPaths(gh, wt, ['diff', '--name-only', '--diff-filter=U']);
+}
+
+function mergeInProgress(gh, wt) {
+  try {
+    gh.git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], wt.wtPath);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasConflictMarker(wt, file) {
+  const full = path.join(wt.wtPath, file);
+  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return false;
+  return CONFLICT_MARKER.test(fs.readFileSync(full, 'utf8'));
+}
+
+/** Insertions plus deletions against the base, the diff stat line, and whether a UI file changed. */
+function diffFacts(gh, worktrees) {
+  let totalDiffLines = 0;
+  let uiChanged = false;
+  const stats = [];
+  for (const wt of worktrees) {
+    const stat = gh.git(['diff', '--shortstat', `origin/${wt.baseBranch}...HEAD`], wt.wtPath);
+    if (stat) stats.push(wt.relDir ? `[${wt.key}] ${stat}` : stat);
+    const ins = stat.match(/(\d+) insertion/);
+    const del = stat.match(/(\d+) deletion/);
+    totalDiffLines += Number(ins ? ins[1] : 0) + Number(del ? del[1] : 0);
+    const names = gh.git(['diff', '--name-only', `origin/${wt.baseBranch}...HEAD`], wt.wtPath);
+    if (names && names.split(/\r?\n/).some((f) => isUiFile(f))) uiChanged = true;
+  }
+  return { totalDiffLines, uiChanged, diffStat: stats.join(' | ') };
+}
+
+/** `.define/review.json` has at least one `serious` finding. */
+function hasSeriousFindings(run) {
+  const file = path.join(run.worktreePath, '.define', 'review.json');
+  let review;
+  try {
+    review = readOptionalJson(file);
+  } catch (err) {
+    throw new Error(`.define/review.json is not valid JSON: ${err.message}`);
+  }
+  return Boolean(review && Array.isArray(review.serious) && review.serious.length > 0);
+}
+
+function readVote(file, aspect) {
+  try {
+    const vote = readOptionalJson(file);
+    if (vote) return vote;
+  } catch (_) {
+    // An unreadable vote counts as a missing one.
+  }
+  return { aspect, verdict: 'human', humanChecks: [{ reason: 'unverifiable', detail: 'Missing route.json' }] };
+}
+
+/**
+ * Verify stage (spec 3.3): merge the base, `check`, `e2e-all`, then the read-only review, one fix round
+ * for serious findings with the gates again, the specialist route, and the pull requests.
+ * The shared lifecycle (claim, worktrees, rails, checkpoints, repair rounds, push, failure report) is `runStage`.
+ * Verify never merges a pull request.
+ */
+async function runVerifyStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false, state = null, runCmd = null }) {
+  const proj = getProjectConfig(config, getCardProject(card, config.defaultProject));
   const branchName = getStoryBranch(config, card);
   const storySlug = getStoryFolderName(card);
-  const worktreePath = path.join(config.worktreeRoot, `${card.idShort}-verify`);
-  const workspaceDocsDir = getWorkspaceDocsDir(proj);
+  const docsDir = getWorkspaceDocsDir(proj);
   const reposContext = getReposContext(proj);
-
-  try {
-    const worktrees = createProjectWorktrees({
-      gh,
-      proj,
-      worktreePath,
+  const exec = runCmd || runShellCommand;
+  const ctx = {
+    card, config, trello, gh, gemini, telegram, dryRun, runCmd,
+    state: state || new RunnerState({ logDir: config.logDir }),
+  };
+  const agentFiles = () => ({
+    'context.json': {
+      project: proj.name,
+      docsDir,
+      storySlug,
       branchName,
-      fromOrigin: false,
-    });
+      baseBranch: proj.baseBranch,
+      ...(reposContext ? { repos: reposContext } : {}),
+    },
+  });
 
-    // Merge baseBranch cleanly across all repos so review evaluates the exact mergeable trees
-    let cleanMerge = true;
-    let totalDiffLines = 0;
-    let uiChanged = false;
-    const diffStats = [];
-    for (const wt of worktrees) {
+  /** Commit what is staged (a merge) as AI Agent, with the trailers every AI commit carries. */
+  const commitMerge = (wt) => commitWithAiIdentity({
+    ghClient: gh,
+    worktreePath: wt.wtPath,
+    message: `merge(${proj.name}): ${wt.baseBranch} into ${branchName} for #${card.idShort}`,
+    model: getStageModel(config, 'verify'),
+    harnessVersion: config.harnessVersion,
+    runBy: config.runBy,
+    cli: config.cli,
+  });
+
+  /** After a repair round on a conflict: no marker, nothing unmerged, then the merge commit. */
+  const finishMerge = async (conflicts, changed) => {
+    const staged = [];
+    for (const { wt, files } of conflicts) {
+      if (!mergeInProgress(gh, wt)) return { ok: false, cause: `the merge of ${wt.baseBranch} in ${wt.key} is no longer in progress` };
+      const paths = [...new Set([...files, ...((changed && changed[wt.key]) || [])])];
+      const marked = paths.filter((f) => hasConflictMarker(wt, f));
+      if (marked.length > 0) {
+        const list = marked.map((f) => displayPath(wt, f));
+        return { ok: false, cause: `conflict markers left in ${list.join(', ')}`, output: list.join('\n') };
+      }
+      const known = paths.filter(
+        (f) => fs.existsSync(path.join(wt.wtPath, f)) || gh.git(['--literal-pathspecs', 'ls-files', '--', f], wt.wtPath)
+      );
+      if (known.length > 0) gh.git(['--literal-pathspecs', 'add', '-A', '--', ...known], wt.wtPath);
+      const left = unmergedPaths(gh, wt);
+      if (left.length > 0) {
+        const list = left.map((f) => displayPath(wt, f));
+        return { ok: false, cause: `still unmerged: ${list.join(', ')}`, output: list.join('\n') };
+      }
+      staged.push(wt);
+    }
+    for (const wt of staged) commitMerge(wt);
+    return { ok: true };
+  };
+
+  // Spec 3.7: the runner merges; a clean merge is committed here, a conflict is left for a repair round.
+  const mergeBaseGate = async (run) => {
+    if (run.data.cleanMerge === undefined) run.data.cleanMerge = true;
+    const conflicts = [];
+    for (const wt of run.worktrees) {
       try {
-        gh.git(['merge', `origin/${wt.baseBranch}`, '--no-edit'], wt.wtPath);
-      } catch {
-        cleanMerge = false;
+        gh.git([...AI_IDENTITY, 'merge', '--no-commit', `origin/${wt.baseBranch}`], wt.wtPath);
+      } catch (err) {
+        const files = unmergedPaths(gh, wt);
+        if (files.length === 0) throw err;
+        conflicts.push({ wt, files });
+        continue;
       }
-      const stat = gh.git(['diff', '--shortstat', `origin/${wt.baseBranch}...HEAD`], wt.wtPath);
-      if (stat) diffStats.push(wt.relDir ? `[${wt.key}] ${stat}` : stat);
-      const m = stat.match(/(\d+)\s+insertion.*?(\d+)\s+deletion|(\d+)\s+insertion|(\d+)\s+deletion/);
-      if (m) {
-        totalDiffLines += Number(m[1] || m[3] || 0) + Number(m[2] || m[4] || 0);
-      }
-      const changedNames = gh.git(['diff', '--name-only', `origin/${wt.baseBranch}...HEAD`], wt.wtPath);
-      if (changedNames && changedNames.split(/\r?\n/).some((f) => isUiFile(f))) {
-        uiChanged = true;
-      }
+      if (mergeInProgress(gh, wt)) commitMerge(wt);
     }
-    const diffStat = diffStats.join(' | ');
+    if (conflicts.length === 0) return { ok: true };
+    run.data.cleanMerge = false;
 
-    // Run E2E + UI snapshot suite on any repo with commits ahead & an e2eCommand configured
-    const evidenceDir = path.join(worktreePath, '.define', 'evidence');
-    fs.mkdirSync(evidenceDir, { recursive: true });
-    for (const wt of worktrees) {
-      if (!wt.e2eCommand) continue;
-      const ahead = countCommitsAhead(gh, wt.wtPath, wt.baseBranch);
-      if (ahead === 0) continue;
-      const e2eRes = await runShellCommand(wt.e2eCommand, wt.wtPath, 10 * 60 * 1000, {
-        SDLC_EVIDENCE_DIR: evidenceDir,
-      });
-      if (!e2eRes.ok) {
-        throw new Error(`[${wt.key}] E2E command '${wt.e2eCommand}' failed (exit ${e2eRes.exitCode}):\n${e2eRes.stderr.slice(-800) || e2eRes.stdout.slice(-800)}`);
-      }
+    for (const { wt, files } of conflicts) {
+      const hit = files.find((f) => matchesAny(f, wt.protectedPaths || []));
+      if (!hit) continue;
+      for (const c of conflicts) gh.git(['merge', '--abort'], c.wt.wtPath);
+      return { ok: false, needsHuman: true, cause: `conflict with ${wt.baseBranch} in protected path ${displayPath(wt, hit)}` };
     }
-
-    // 1. Main review
-    prepareStageWorkspace({
-      worktreePath,
-      skillDir: resolveSkillDir(config, 'sdlc-verify'),
-      files: {
-        'card.json': card,
-        'context.json': {
-          project: proj.name,
-          docsDir: workspaceDocsDir,
-          storySlug,
-          branchName,
-          baseBranch: proj.baseBranch,
-          ...(reposContext ? { repos: reposContext } : {}),
-        },
-      },
-    });
-
-    // Capture any pre-existing dirty files (e.g. lockfiles touched by e2eCommand) so review rails only check files modified by the review agent.
-    const preReviewChanged = new Set();
-    for (const wt of worktrees) {
-      for (const f of gh.getChangedFiles(wt.wtPath)) {
-        if (!f.startsWith('.define/')) {
-          preReviewChanged.add(`${wt.key}:${f}`);
-        }
-      }
-    }
-
-    const revRes = await gemini.runStage({ stage: 'review', worktreePath, cardId: card.idShort });
-    if (revRes.exitCode !== 0 || revRes.timedOut) {
-      throw new Error(`Agent (${config.cli || 'agy'}) review failed (exit ${revRes.exitCode})`);
-    }
-
-    const revDiffGh = {
-      getChangedFiles: (wtPath) => {
-        const wt = worktrees.find((w) => w.wtPath === wtPath);
-        const key = wt ? wt.key : 'default';
-        return gh.getChangedFiles(wtPath).filter((f) => f.startsWith('.define/') || !preReviewChanged.has(`${key}:${f}`));
-      },
+    const list = conflicts.flatMap(({ wt, files }) => files.map((f) => displayPath(wt, f)));
+    const bases = [...new Set(conflicts.map((c) => c.wt.baseBranch))].join(', ');
+    return {
+      ok: false,
+      cause: `merge conflict with ${bases} in ${list.join(', ')}`,
+      output: `Unmerged paths:\n${list.join('\n')}`,
+      afterRepair: (r, changed) => finishMerge(conflicts, changed),
     };
-    const revRail = verifyProjectRails({ gh: revDiffGh, proj, worktrees, stage: 'review', storySlug });
-    if (!revRail.ok) {
-      throw new Error(`Rails rejected review output: ${revRail.violations.join('; ')}`);
+  };
+
+  const checkGate = async (run) => {
+    const reports = [];
+    run.data.checkReports = reports;
+    const { env } = run.gateEnv();
+    for (const wt of run.worktrees) {
+      if (countCommitsAhead(gh, wt.wtPath, wt.baseBranch) === 0) continue;
+      const timeoutMs = (wt.checkTimeoutMinutes || config.checkTimeoutMinutes || 20) * 60 * 1000;
+      const logPath = run.logPathFor(`check-${wt.key}`);
+      const res = await exec(wt.checkCommand, wt.wtPath, timeoutMs, env, logPath);
+      if (!res.ok) {
+        const why = res.timedOut ? 'timed out' : `failed (exit ${res.exitCode})`;
+        const both = [res.stdout, res.stderr].map((s) => String(s || '')).filter((s) => s.trim()).join('\n');
+        return {
+          ok: false,
+          startFailed: Boolean(res.startFailed),
+          repo: wt.key,
+          command: wt.checkCommand,
+          cause: `checkCommand ${why} in ${wt.key}: ${wt.checkCommand}`,
+          output: tailOutput(both),
+          logPath: res.logPath || logPath,
+        };
+      }
+      reports.push({ repo: wt.key, command: wt.checkCommand, exitCode: res.exitCode });
     }
+    return { ok: true };
+  };
 
-    let review = readOptionalJson(path.join(worktreePath, '.define/review.json')) || { serious: [] };
-    if (Array.isArray(review.serious) && review.serious.length > 0) {
-      // One fix round
-      const fixRes = await gemini.runStage({ stage: 'fix', worktreePath, cardId: card.idShort });
-      if (fixRes.exitCode !== 0 || fixRes.timedOut) {
-        throw new Error(`Agent (${config.cli || 'agy'}) fix round failed (exit ${fixRes.exitCode})`);
-      }
-      const fixRail = verifyProjectRails({ gh, proj, worktrees, stage: 'fix', storySlug });
-      if (!fixRail.ok) throw new Error(`Rails rejected fix output: ${fixRail.violations.join('; ')}`);
-
-      for (const wt of worktrees) {
-        const changed = (fixRail.changedByRepo[wt.key] || []).filter((f) => !f.startsWith('.define/'));
-        if (worktrees.length > 1 && changed.length === 0) continue;
-        const checkAfterFix = await runShellCommand(wt.checkCommand, wt.wtPath);
-        if (!checkAfterFix.ok) {
-          throw new Error(`[${wt.key}] Checks failed after fix round (exit ${checkAfterFix.exitCode}):\n${checkAfterFix.stderr.slice(-800) || checkAfterFix.stdout.slice(-800)}`);
-        }
-      }
-
-      if (!dryRun) {
-        commitAndPushWorktrees({
-          gh,
-          worktrees,
-          branchName,
-          message: `fix(${proj.name}): address review findings for #${card.idShort}`,
-          model: getStageModel(config, 'fix'),
-          harnessVersion: config.harnessVersion,
-          runBy: config.runBy,
-          cli: config.cli,
-        });
+  // Today's E2E run as a gate: screenshots land in the evidence directory that onSuccess uploads.
+  const e2eGate = async (run) => {
+    const { env } = run.gateEnv();
+    for (const wt of run.worktrees) {
+      if (!wt.e2eCommand || countCommitsAhead(gh, wt.wtPath, wt.baseBranch) === 0) continue;
+      const timeoutMs = (wt.e2eTimeoutMinutes || config.e2eTimeoutMinutes || 15) * 60 * 1000;
+      const logPath = run.logPathFor(`e2e-${wt.key}`);
+      const res = await exec(wt.e2eCommand, wt.wtPath, timeoutMs, env, logPath);
+      if (!res.ok) {
+        const why = res.timedOut ? 'timed out' : `failed (exit ${res.exitCode})`;
+        const both = [res.stdout, res.stderr].map((s) => String(s || '')).filter((s) => s.trim()).join('\n');
+        return {
+          ok: false,
+          startFailed: Boolean(res.startFailed),
+          repo: wt.key,
+          command: wt.e2eCommand,
+          cause: `e2eCommand ${why} in ${wt.key}: ${wt.e2eCommand}`,
+          output: tailOutput(both),
+          logPath: res.logPath || logPath,
+        };
       }
     }
+    return { ok: true };
+  };
 
-    // 2. Specialist route team (only needed when autoMerge is enabled; otherwise every PR routes to human QA)
+  // The specialist votes (autoMerge only) on the final commit; the gates before it are green.
+  const routeStep = async (run) => {
+    const facts = diffFacts(gh, run.worktrees);
+    run.data.diffStat = facts.diffStat;
+    const screenshots = collectEvidenceScreenshots(run.worktreePath);
+    run.data.screenshots = screenshots;
     let route = { route: 'route:human', railFailures: [] };
     if (proj.autoMerge) {
-      const aspects = ['spec', 'security', 'scope', 'ux'];
       const votes = [];
-      const routeVotePath = path.join(worktreePath, '.define/route.json');
-      for (const aspect of aspects) {
-        fs.rmSync(routeVotePath, { force: true });
-        prepareStageWorkspace({
-          worktreePath,
-          skillDir: resolveSkillDir(config, 'sdlc-verify'),
-          files: {
-            'route-context.json': { aspect, storySlug, docsDir: workspaceDocsDir, ...(reposContext ? { repos: reposContext } : {}) },
-          },
+      const votePath = path.join(run.worktreePath, '.define', 'route.json');
+      for (const aspect of ROUTE_ASPECTS) {
+        fs.rmSync(votePath, { force: true });
+        await run.readOnlyAgent({
+          name: `route-${aspect}`,
+          stage: 'route',
+          skill: 'sdlc-verify',
+          files: () => ({
+            'route-context.json': { aspect, storySlug, docsDir, ...(reposContext ? { repos: reposContext } : {}) },
+          }),
         });
-        await gemini.runStage({ stage: 'route', worktreePath, cardId: `${card.idShort}-${aspect}` });
-        const vote = readOptionalJson(routeVotePath);
-        votes.push(vote || { aspect, verdict: 'human', humanChecks: [{ reason: 'unverifiable', detail: 'Missing route.json' }] });
+        votes.push(readVote(votePath, aspect));
       }
-
-      const screenshots = collectEvidenceScreenshots(worktreePath);
-    if (uiChanged && screenshots.length > 0 && screenshots.every((s) => /-login\.png$/i.test(s.name))) {
-      route.railFailures = [
-        ...(route.railFailures || []),
-        'Only login smoke screenshots found; add feature-specific E2E spec & screenshots',
-      ];
-    }
-      const hasScreenshots = screenshots.length > 0;
-      const isDefectFix = (card.labels || []).some((l) => l.name === 'decision:fix');
       route = evaluateRouteDecision({
         votes,
-        diffLines: totalDiffLines,
+        diffLines: facts.totalDiffLines,
         maxLines: config.autoMergeMaxLines,
-        escalatedPlan: (card.labels || []).some((l) => l.name === 'ai-planned'),
+        escalatedPlan: hasLabel(card, 'ai-planned'),
         checksGreen: true,
-        cleanMerge,
-        uiChanged,
-        hasScreenshots,
-        isDefectFix,
+        cleanMerge: run.data.cleanMerge !== false,
+        uiChanged: facts.uiChanged,
+        hasScreenshots: screenshots.length > 0,
+        isDefectFix: hasLabel(card, 'decision:fix'),
       });
     }
-    const screenshots = collectEvidenceScreenshots(worktreePath);
-    if (uiChanged && screenshots.length > 0 && screenshots.every((s) => /-login\.png$/i.test(s.name))) {
+    if (facts.uiChanged && screenshots.length > 0 && screenshots.every((s) => /-login\.png$/i.test(s.name))) {
       route.railFailures = [
         ...(route.railFailures || []),
         'Only login smoke screenshots found; add feature-specific E2E spec & screenshots',
       ];
     }
+    run.data.route = route;
+    return null;
+  };
 
-    if (!dryRun) {
+  const noFindings = (run) => !hasSeriousFindings(run);
+
+  return runStage({
+    name: 'verify',
+    ctx,
+    proj,
+    branchName,
+    storySlug,
+    worktreeName: `${card.idShort}-verify`,
+    fromOrigin: false,
+    preflight: 'repo',
+    steps: [
+      { type: 'gate', name: 'merge-base', keepsTree: true, run: mergeBaseGate },
+      { type: 'gate', name: 'check', blameBase: true, run: checkGate },
+      { type: 'gate', name: 'e2e-all', run: e2eGate },
+      { type: 'agent', name: 'review', stage: 'review', skill: 'sdlc-verify', readOnly: true, files: agentFiles },
+      {
+        type: 'agent',
+        name: 'fix',
+        stage: 'fix',
+        skill: 'sdlc-verify',
+        skipIf: noFindings,
+        repairBudget: 1,
+        countsAsRepair: true,
+        commitMessage: `fix(${proj.name}): address review findings for #${card.idShort}`,
+        files: agentFiles,
+      },
+      // After the fix, with the fix's own round; nothing to check again when there was no fix.
+      { type: 'gate', name: 'check', blameBase: true, skipIf: noFindings, run: checkGate },
+      { type: 'gate', name: 'e2e-all', skipIf: noFindings, run: e2eGate },
+      { type: 'runner', name: 'route', run: routeStep },
+    ],
+    nextOnFailure: 'Read the log, then remove the `ai-verify-failed` label to run Verify again.',
+    onSuccess: async (run) => {
+      const route = run.data.route;
+      const worktreePath = run.worktreePath;
       const prBody = readOptionalFile(path.join(worktreePath, '.define/mr.md')) ||
         `Automated PR for Trello card #${card.idShort}: ${card.name}\n\nRoute: \`${route.route}\``;
 
+      // The engine pushed the branch; a pull request that cannot be opened fails here, before any label.
       const prUrls = [];
-      for (const wt of worktrees) {
-        const ahead = countCommitsAhead(gh, wt.wtPath, wt.baseBranch);
-        if (ahead === 0) continue;
-        gh.pushBranch(wt.wtPath, branchName);
+      for (const wt of run.worktrees) {
+        if (countCommitsAhead(gh, wt.wtPath, wt.baseBranch) === 0) continue;
         const pr = gh.ensurePullRequest({
           worktreePath: wt.wtPath,
           branchName,
@@ -275,21 +389,22 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
       }
 
       const uploadedFiles = await uploadVerifyEvidence({
-        trello,
-        card,
-        worktreePath,
-        prUrls,
-        route,
-        diffStat,
+        trello, card, worktreePath, prUrls, route, diffStat: run.data.diffStat,
       });
 
       await trello.addLabelToCard(card.id, 'ai-verified', 'green');
       await trello.addLabelToCard(card.id, route.route, route.route === 'route:agent' ? 'sky' : 'orange');
       await trello.moveCardToList(card.id, config.trello.lists.verified);
-      await trello.addComment(
-        card.id,
-        `**AI Agent — Ready to Test (#${card.idShort})**\n\nPR(s): ${prUrls.length ? prUrls.join(' | ') : branchName}\nRoute: \`${route.route}\`${uploadedFiles.length ? `\nEvidence: ${uploadedFiles.map((f) => `\`${f}\``).join(', ')}` : ''}${route.railFailures.length ? `\nRails: ${route.railFailures.join('; ')}` : ''}`
-      );
+      const lines = [
+        `**AI Agent — Ready to Test (#${card.idShort})**`,
+        '',
+        `PR(s): ${prUrls.length ? prUrls.join(' | ') : branchName}`,
+        `Route: \`${route.route}\``,
+        ...(uploadedFiles.length ? [`Evidence: ${uploadedFiles.map((f) => `\`${f}\``).join(', ')}`] : []),
+        ...(route.railFailures.length ? [`Rails: ${route.railFailures.join('; ')}`] : []),
+        ...(run.restored.length ? [`Restored after review: ${run.restored.join(', ')}`] : []),
+      ];
+      await trello.addComment(card.id, lines.join('\n'));
 
       if (telegram && telegram.isConfigured()) {
         await telegram.notifyHumanGate({
@@ -302,24 +417,15 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
         }).catch(() => {});
 
         if (typeof telegram.sendPhoto === 'function') {
-          for (const shot of screenshots.slice(0, 4)) {
+          for (const shot of (run.data.screenshots || []).slice(0, 4)) {
             await telegram.sendPhoto(shot.fullPath, shot.name, `[#${card.idShort}] UI Evidence: ${shot.name}`).catch(() => {});
           }
         }
       }
-    }
 
-    return { status: 'verified', route: route.route, branchName };
-  } catch (err) {
-    if (!dryRun) {
-      await trello.addLabelToCard(card.id, 'ai-verify-failed', 'red').catch(() => {});
-      await trello.addComment(card.id, `**AI Agent — Verify failed**\n\n${err.message}`).catch(() => {});
-    }
-    return { status: 'failed', error: err.message };
-  } finally {
-    await trello.releaseClaim(card.id, 'verify', dryRun).catch(() => {});
-    removeProjectWorktrees({ gh, proj, worktreePath });
-  }
+      return { status: 'verified', route: route.route, branchName };
+    },
+  });
 }
 
 module.exports = { runVerifyStage, uploadVerifyEvidence };

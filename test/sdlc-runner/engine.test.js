@@ -570,6 +570,195 @@ test('partial work that fails rails is not committed; the worktree is kept and n
   assert.ok(commentCalls(t.trello)[0].includes(t.worktreePath));
 });
 
+// ---- gate hooks, budgets and protected paths (Verify on the engine) ---------------------------
+
+test('a gate result with needsHuman stops as needs-human without a repair round', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.steps = [agentStep(), gateStep(async () => ({ ok: false, needsHuman: true, cause: 'conflict in protected path build.config.js' }))];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'needs-human');
+  assert.strictEqual(t.agent.calls.length, 1);
+  assert.match(commentCalls(t.trello)[0], /conflict in protected path build\.config\.js/);
+  assert.match(commentCalls(t.trello)[0], /Tried: 0 repair round/);
+});
+
+test('afterRepair finishes a red gate after each repair round instead of running it again', async () => {
+  const t = makeDef({ agent: [writes({ 'src/b.js': 'b1\n' }), writes({ 'src/b.js': 'b2\n' })] });
+  let gateRuns = 0;
+  const afterCalls = [];
+  const answers = [{ ok: false, cause: 'markers left', output: 'src/b.js' }, { ok: true }];
+  t.def.steps = [gateStep(async () => {
+    gateRuns += 1;
+    return {
+      ok: false,
+      cause: 'conflict',
+      output: 'src/b.js',
+      afterRepair: async (run, changed) => {
+        afterCalls.push(changed.default.slice());
+        return answers.shift();
+      },
+    };
+  }, { keepsTree: true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'built');
+  assert.strictEqual(gateRuns, 1, 'the gate is not run again');
+  assert.deepStrictEqual(afterCalls, [['src/b.js'], ['src/b.js']]);
+  assert.deepStrictEqual(t.agent.calls.map((c) => c.stage), ['repair', 'repair']);
+  assert.match(originFiles(t.originPath), /src\/b\.js/, 'what the round changed is committed after afterRepair');
+});
+
+test('a gate that keeps its tree: the repair round is judged only on what the agent changed', async () => {
+  let seenByRepair = null;
+  const t = makeDef({
+    files: { 'README.md': 'x\n', 'src/base.js': 'old' },
+    agent: [
+      writes({ 'docs/stories/7-x/intent.md': '# Intent\n' }),
+      async (args) => {
+        seenByRepair = read(args.worktreePath, 'src/base.js');
+        return writes({ 'docs/stories/7-x/notes.md': 'resolved\n' })(args);
+      },
+    ],
+  });
+  t.def.name = 'define';
+  t.def.steps = [
+    agentStep({ name: 'define-agent', stage: 'define', skill: 'sdlc-define' }),
+    gateStep(async (run) => {
+      write(run.worktreePath, 'src/base.js', 'from base');
+      return { ok: false, cause: 'conflict', output: '', afterRepair: async () => ({ ok: true }) };
+    }, { keepsTree: true }),
+  ];
+  t.def.onSuccess = async () => ({ status: 'defined' });
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'defined', 'src/base.js came from the gate, not from the agent');
+  assert.strictEqual(seenByRepair, 'from base');
+});
+
+test('repairBudget: the gates after a step share its own rounds', async () => {
+  // First segment uses both stage rounds; the fix segment still gets its one round.
+  let firstRuns = 0;
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  let secondRuns = 0;
+  t.def.steps = [
+    agentStep(),
+    gateStep(async () => {
+      firstRuns += 1;
+      return firstRuns <= 2 ? { ok: false, cause: 'red' } : { ok: true };
+    }),
+    agentStep({ name: 'fix', stage: 'fix', repairBudget: 1 }),
+    gateStep(async () => {
+      secondRuns += 1;
+      return secondRuns <= 1 ? { ok: false, cause: 'red after fix' } : { ok: true };
+    }, { name: 'check-again' }),
+  ];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'built');
+  assert.deepStrictEqual(t.agent.calls.map((c) => c.stage), ['build', 'repair', 'repair', 'fix', 'repair']);
+  assert.strictEqual(firstRuns, 3, 'gates before the budget step are not run again in its segment');
+
+  const t2 = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t2.def.steps = [agentStep(), agentStep({ name: 'fix', stage: 'fix', repairBudget: 1 }), gateStep(alwaysRed)];
+  const red = await runStage(t2.def);
+  assert.strictEqual(red.failureClass, 'story-red');
+  assert.deepStrictEqual(t2.agent.calls.map((c) => c.stage), ['build', 'fix', 'repair']);
+});
+
+test('gateEnv gives CI, the card, the story and the evidence directory', async () => {
+  const t = makeDef();
+  let seen = null;
+  t.def.steps = [gateStep(async (run) => {
+    seen = run.gateEnv();
+    return { ok: true };
+  })];
+  await runStage(t.def);
+  const evidenceDir = path.join(t.worktreePath, '.define', 'evidence');
+  assert.deepStrictEqual(seen, {
+    evidenceDir,
+    env: { CI: '1', SDLC_CARD: '7', SDLC_STORY_SLUG: '7-x', SDLC_EVIDENCE_DIR: evidenceDir },
+  });
+});
+
+test('a protected path changed by a writing step outside repair rounds is listed, not stopped', async () => {
+  const t = makeDef({
+    files: { 'README.md': 'x\n', 'build.config.js': 'strict\n' },
+    repo: { protectedPaths: ['build.config.js'] },
+    agent: [writes({ 'build.config.js': 'with plugin\n', 'src/a.js': 'a\n' })],
+  });
+  let listed = null;
+  t.def.steps = [agentStep()];
+  t.def.onSuccess = async (run) => {
+    listed = run.protectedChanged;
+    return { status: 'built' };
+  };
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'built');
+  assert.deepStrictEqual(listed, ['build.config.js']);
+});
+
+test('a writing step that counts as a repair round and changes a protected path is needs-human', async () => {
+  const t = makeDef({
+    files: { 'README.md': 'x\n', 'build.config.js': 'strict\n' },
+    repo: { protectedPaths: ['build.config.js'] },
+    agent: [writes({ 'build.config.js': 'lenient\n' })],
+  });
+  t.def.steps = [agentStep({ name: 'fix', stage: 'fix', countsAsRepair: true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'needs-human');
+  assert.match(commentCalls(t.trello)[0], /build\.config\.js/);
+  assert.match(originFiles(t.originPath), /build\.config\.js/, 'the change is kept as a checkpoint');
+});
+
+test('a merge left in progress is aborted before the failure is reported', async () => {
+  const t = makeDef({ files: { 'README.md': 'x' } });
+  git(['checkout', '-b', 'side'], t.repoPath);
+  write(t.repoPath, 'README.md', 'side');
+  git(['commit', '-am', 'side'], t.repoPath);
+  git(['checkout', 'main'], t.repoPath);
+  write(t.repoPath, 'README.md', 'main');
+  git(['commit', '-am', 'main'], t.repoPath);
+  let mergeHeadAtReport = null;
+  const addLabel = t.trello.addLabelToCard;
+  t.trello.addLabelToCard = async (...args) => {
+    mergeHeadAtReport = fs.existsSync(path.join(t.repoPath, '.git', 'worktrees', '7-build', 'MERGE_HEAD'));
+    return addLabel(...args);
+  };
+  t.def.steps = [gateStep(async (run) => {
+    try { git(['merge', 'side'], run.worktrees[0].wtPath); } catch (_) { /* conflict expected */ }
+    assert.ok(fs.existsSync(path.join(t.repoPath, '.git', 'worktrees', '7-build', 'MERGE_HEAD')), 'merge in progress');
+    return { ok: false, needsHuman: true, cause: 'conflict' };
+  }, { keepsTree: true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'needs-human');
+  assert.strictEqual(mergeHeadAtReport, false);
+});
+
+test('readOnlyAgent from a runner step restores what the agent changed', async () => {
+  const t = makeDef({ agent: [writes({ 'README.md': 'rewritten\n', 'src/new.js': 'n\n', '.define/route.json': '{}' })] });
+  let status = null;
+  t.def.steps = [{
+    type: 'runner',
+    name: 'route',
+    run: async (run) => {
+      await run.readOnlyAgent({ name: 'route-spec', stage: 'route', skill: 'sdlc-verify', files: () => ({ 'route-context.json': { aspect: 'spec' } }) });
+      return null;
+    },
+  }];
+  t.def.onSuccess = async (run) => {
+    status = run.def.ctx.gh.getChangedFiles(run.worktreePath).filter((f) => !f.startsWith('.define/'));
+    return { status: 'built', restored: run.restored.slice().sort() };
+  };
+  const result = await runStage(t.def);
+  assert.deepStrictEqual(result, { status: 'built', restored: ['README.md', 'src/new.js'] });
+  assert.deepStrictEqual(status, []);
+  assert.strictEqual(t.agent.calls[0].stage, 'route');
+});
+
+test('a gate whose skipIf is true does not run', async () => {
+  const t = makeDef();
+  t.def.steps = [gateStep(async () => { throw new Error('must not run'); }, { skipIf: () => true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'built');
+});
+
 test('repair has a prompt and may write like build', () => {
   const { STAGE_PROMPTS } = require('../../tools/sdlc-runner/lib/gemini');
   const { isPathAllowedForStage } = require('../../tools/sdlc-runner/lib/rails');

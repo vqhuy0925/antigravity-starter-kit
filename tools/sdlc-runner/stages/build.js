@@ -196,11 +196,12 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
     const reports = [];
     run.data.checkReports = reports;
     const exec = runCmd || runShellCommand;
+    const { env } = run.gateEnv();
     for (const wt of run.worktrees) {
       if (!needsCheck(gh, proj, run.worktrees, wt)) continue;
       const timeoutMs = (wt.checkTimeoutMinutes || config.checkTimeoutMinutes || 20) * 60 * 1000;
       const logPath = run.logPathFor(`check-${wt.key}`);
-      const res = await exec(wt.checkCommand, wt.wtPath, timeoutMs, null, logPath);
+      const res = await exec(wt.checkCommand, wt.wtPath, timeoutMs, env, logPath);
       if (!res.ok) {
         const why = res.timedOut ? 'timed out' : `failed (exit ${res.exitCode})`;
         const both = [res.stdout, res.stderr].map((s) => String(s || '')).filter((s) => s.trim()).join('\n');
@@ -285,9 +286,11 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
       if (config.trello.lists.built !== config.trello.lists.planned) {
         await trello.moveCardToList(card.id, config.trello.lists.built);
       }
+      // Design 3.6: protected files the build step changed are allowed, and named here.
+      const protectedLine = run.protectedChanged.length ? `\nProtected files changed: ${run.protectedChanged.join(', ')}` : '';
       await trello.addComment(
         card.id,
-        `**AI Agent — Build Done (#${card.idShort})**\n\nBranch: \`${branchName}\`\nRepos updated: ${updatedRepos.map((r) => `\`${r}\``).join(', ') || 'none'}\nChecks passed: ${checkedSummary}\nTest evidence uploaded as \`evidence-tests-${card.idShort}.txt\`.`
+        `**AI Agent — Build Done (#${card.idShort})**\n\nBranch: \`${branchName}\`\nRepos updated: ${updatedRepos.map((r) => `\`${r}\``).join(', ') || 'none'}\nChecks passed: ${checkedSummary}\nTest evidence uploaded as \`evidence-tests-${card.idShort}.txt\`.${protectedLine}`
       );
       return { status: 'built', branchName };
     },

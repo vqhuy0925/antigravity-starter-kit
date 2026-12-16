@@ -175,9 +175,10 @@ function read(dir, rel) {
 /**
  * A Build story on real git: one repository (key `default`) or several (`repoKeys`), checkCommand `chk`.
  * `baseRed`: repository keys whose base branch fails `chk`. `storyRed(cwd)`: true when `chk` in the
- * story worktree is red. Every command run is recorded in `t.commands` as { command, cwd, base }.
+ * story worktree is red. Every command run is recorded in `t.commands` as { command, cwd, base, env }.
+ * `files`: the fixture's files; `repo`: more project keys (one repository only).
  */
-function makeBuildStory({ repoKeys = null, baseRed = [], storyRed = () => false, cardLabels = [] } = {}) {
+function makeBuildStory({ repoKeys = null, baseRed = [], storyRed = () => false, cardLabels = [], files = undefined, repo = {} } = {}) {
   const root = makeTempDir();
   const fixtures = {};
   let projectConfig;
@@ -189,8 +190,8 @@ function makeBuildStory({ repoKeys = null, baseRed = [], storyRed = () => false,
     }
     projectConfig = { repos, baseBranch: 'main', docsDir: 'docs/stories' };
   } else {
-    fixtures.default = makeGitFixture();
-    projectConfig = { repoPath: fixtures.default.repoPath, baseBranch: 'main', docsDir: 'docs/stories', checkCommand: 'chk' };
+    fixtures.default = makeGitFixture(files ? { files } : {});
+    projectConfig = { repoPath: fixtures.default.repoPath, baseBranch: 'main', docsDir: 'docs/stories', checkCommand: 'chk', ...repo };
   }
   const configPath = path.join(root, 'config.json');
   fs.writeFileSync(configPath, JSON.stringify({
@@ -209,7 +210,7 @@ function makeBuildStory({ repoKeys = null, baseRed = [], storyRed = () => false,
   const commands = [];
   const runCmd = async (command, cwd, timeoutMs, env, logPath) => {
     const m = /^base-(.+)-[0-9a-f]{7}$/.exec(path.basename(cwd));
-    commands.push({ command, cwd, base: m ? m[1] : null });
+    commands.push({ command, cwd, base: m ? m[1] : null, env });
     const red = command === 'chk' && (m ? baseRed.includes(m[1]) : storyRed(cwd));
     return { ok: !red, exitCode: red ? 1 : 0, stdout: red ? `FAIL in ${m ? 'base' : 'story'}` : 'all green', stderr: '', logPath };
   };
@@ -407,6 +408,26 @@ test('build: a run without a state argument still works', async () => {
   assert.strictEqual(result.status, 'built');
 });
 
+test('build: the check gate gets the gate environment; protected files the build changed are listed', async () => {
+  const t = makeBuildStory({ files: { 'README.md': 'x\n', 'build.config.js': 'strict\n' }, repo: { protectedPaths: ['build.config.js'] } });
+  t.args.gemini = fakeAgent([planStep(t), writes({ 'src/x.js': 'x\n', 'build.config.js': 'with plugin\n' })]);
+  const result = await runBuildStage(t.args);
+  assert.strictEqual(result.status, 'built');
+  const check = t.commands.find((c) => c.command === 'chk' && !c.base);
+  const evidenceDir = path.join(t.config.worktreeRoot, '7-build', '.define', 'evidence');
+  assert.deepStrictEqual(check.env, { CI: '1', SDLC_CARD: '7', SDLC_STORY_SLUG: t.slug, SDLC_EVIDENCE_DIR: evidenceDir });
+  const done = comments(t).find((c) => c.startsWith('**AI Agent — Build Done (#7)**'));
+  assert.match(done, /\nProtected files changed: build\.config\.js/);
+});
+
+test('build: no protected line when no protected file changed', async () => {
+  const t = makeBuildStory();
+  t.args.gemini = fakeAgent([planStep(t), writes({ 'src/x.js': 'x\n' })]);
+  await runBuildStage(t.args);
+  const done = comments(t).find((c) => c.startsWith('**AI Agent — Build Done (#7)**'));
+  assert.doesNotMatch(done, /Protected files changed/);
+});
+
 test('allTasksChecked', () => {
   assert.strictEqual(allTasksChecked('- [x] a\n- [x] b'), true);
   assert.strictEqual(allTasksChecked('- [x] a\n- [ ] b'), false);
@@ -419,4 +440,279 @@ test('reposNamedByPlan', () => {
   assert.deepStrictEqual(reposNamedByPlan([], one), []);
   const many = [{ key: 'a' }, { key: 'b' }, { key: 'c' }];
   assert.deepStrictEqual(reposNamedByPlan(['c/src/x.js', 'a/y.js', 'a/z.js', 'other/w.js'], many).map((r) => r.key), ['a', 'c']);
+});
+
+// ---- Verify ---------------------------------------------------------------------------------
+
+const { defaultExec } = require('../../tools/sdlc-runner/lib/github');
+const { runVerifyStage } = require('../../tools/sdlc-runner/stages/verify');
+
+/**
+ * A built story on real git, ready for Verify: the story branch on origin with `storyFiles` committed,
+ * then `baseFiles` committed on origin/main after it. checkCommand `chk`: red in the story worktree when
+ * `storyRed(n)` (n counts the story's check runs from 1), red on the base when `baseRed`.
+ * `gh` answers `gh` calls by args (default: no open PR, `pr create` prints a URL); calls go to `t.ghCalls`.
+ */
+function makeVerifyStory({
+  files = { 'README.md': 'x\n' }, repo = {}, storyFiles = { 'src/a.js': 'story' }, baseFiles = null,
+  storyRed = () => false, baseRed = false, gh = null, cardLabels = [],
+} = {}) {
+  const root = makeTempDir();
+  const fixture = makeGitFixture({ files });
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    worktreeRoot: path.join(root, 'worktrees'),
+    logDir: path.join(root, 'logs'),
+    branchPrefix: 'sdlc/',
+    harnessVersion: 'test',
+    runBy: 'tester',
+    projects: { 'acme-app': { repoPath: fixture.repoPath, baseBranch: 'main', docsDir: 'docs/stories', checkCommand: 'chk', ...repo } },
+  }));
+  const config = loadConfig(configPath);
+  const card = { id: 'card-7', idShort: 7, name: 'Add login', labels: cardLabels.map((name) => ({ name })) };
+  const branchName = getStoryBranch(config, card);
+  const r = fixture.repoPath;
+  git(['checkout', '-b', branchName], r);
+  for (const [rel, content] of Object.entries(storyFiles)) write(r, rel, content);
+  git(['add', '-A'], r);
+  git(['commit', '-m', 'build'], r);
+  git(['push', 'origin', branchName], r);
+  git(['checkout', 'main'], r);
+  if (baseFiles) {
+    for (const [rel, content] of Object.entries(baseFiles)) write(r, rel, content);
+    git(['add', '-A'], r);
+    git(['commit', '-m', 'base moved on'], r);
+    git(['push', 'origin', 'main'], r);
+  }
+
+  const commands = [];
+  let storyChecks = 0;
+  const runCmd = async (command, cwd, timeoutMs, env, logPath) => {
+    const base = /^base-.+-[0-9a-f]{7}$/.test(path.basename(cwd));
+    commands.push({ command, cwd, base, env, timeoutMs });
+    let red = false;
+    if (command === 'chk') red = base ? baseRed : storyRed(++storyChecks);
+    return { ok: !red, exitCode: red ? 1 : 0, stdout: red ? `FAIL in ${base ? 'base' : 'story'}` : 'all green', stderr: '', logPath };
+  };
+  const ghCalls = [];
+  const answer = gh || (() => null);
+  const execFn = (bin, args, opts) => {
+    if (bin !== 'gh') return defaultExec(bin, args, opts);
+    ghCalls.push(args);
+    const given = answer(args);
+    if (given) return given;
+    if (args[0] === 'pr' && args[1] === 'list') return { status: 0, stdout: '[]', stderr: '' };
+    if (args[0] === 'pr' && args[1] === 'create') return { status: 0, stdout: 'https://github.example/acme/acme-app/pull/1', stderr: '' };
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const trello = fakeTrello();
+  const state = new RunnerState({ logDir: config.logDir });
+  const args = { card, config, trello, gh: new GitHubClient({ execFn }), gemini: fakeAgent([]), telegram: null, dryRun: false, state, runCmd };
+  const worktreePath = path.join(config.worktreeRoot, '7-verify');
+  return { root, ...fixture, config, trello, card, branchName, commands, ghCalls, state, args, worktreePath };
+}
+
+const NO_FINDINGS = { '.define/review.json': '{"serious":[]}' };
+const ONE_FINDING = { '.define/review.json': '{"serious":[{"title":"null check missing"}]}' };
+const parentsOfTip = (t) => git(['rev-list', '--parents', '-n', '1', t.branchName], t.originPath).trim().split(' ').length - 1;
+const mergeInProgress = (t) => fs.existsSync(path.join(t.repoPath, '.git', 'worktrees', '7-verify', 'MERGE_HEAD'));
+
+test('verify: files changed during review are restored, not failed', async () => {
+  const t = makeVerifyStory({
+    files: { 'README.md': 'x\n', 'package-lock.json': '{}' },
+    repo: { generatedPaths: ['package-lock.json'] },
+  });
+  t.args.gemini = fakeAgent([writes({ 'package-lock.json': '{"v":2}', 'src/a.js': 'rewritten by review', ...NO_FINDINGS })]);
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.status, 'verified');
+  assert.ok(!labels(t).includes('ai-verify-failed'));
+  const ready = comments(t).find((c) => c.startsWith('**AI Agent — Ready to Test (#7)**'));
+  assert.ok(ready, comments(t).join('\n---\n'));
+  assert.match(ready, /Restored after review: src\/a\.js/);
+  assert.doesNotMatch(ready, /package-lock/);
+  assert.strictEqual(git(['show', `${t.branchName}:src/a.js`], t.originPath), 'story');
+});
+
+test('verify: conflict outside protected paths is resolved by a repair round', async () => {
+  const t = makeVerifyStory({
+    files: { 'README.md': 'x\n', 'build.config.js': 'v1', 'src/a.js': 'a0' },
+    repo: { protectedPaths: ['build.config.js'] },
+    storyFiles: { 'src/a.js': 'story' },
+    baseFiles: { 'build.config.js': 'v2', 'src/a.js': 'main' },
+  });
+  let failureSeen = null;
+  const agent = fakeAgent([async (a) => {
+    failureSeen = read(a.worktreePath, '.define/failure.md');
+    return writes({ 'src/a.js': 'resolved' })(a);
+  }]);
+  t.args.gemini = agent;
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.status, 'verified', JSON.stringify(result));
+  assert.deepStrictEqual(stagesOf(agent), ['repair', 'review']);
+  assert.match(failureSeen, /src\/a\.js/);
+  assert.strictEqual(parentsOfTip(t), 2, 'HEAD is a merge commit');
+  assert.strictEqual(git(['show', `${t.branchName}:src/a.js`], t.originPath), 'resolved');
+  assert.strictEqual(git(['show', `${t.branchName}:build.config.js`], t.originPath), 'v2', 'what came from the base is merged in');
+  assert.ok(!labels(t).includes('ai-verify-failed'));
+  assert.ok(labels(t).includes('ai-verified'));
+  // The same identity and trailers as the engine's checkpoints.
+  const commit = git(['log', '-1', '--format=%B', t.branchName], t.originPath);
+  assert.match(commit, /^merge\(acme-app\): main into sdlc\/7-add-login for #7/);
+  assert.match(commit, /\nAI-Tool: .+\nAI-Model: .+\nHarness-Version: test\nRun-By: tester/);
+});
+
+test('verify: a repair round that leaves conflict markers is not merged; the next round finishes it', async () => {
+  const t = makeVerifyStory({
+    files: { 'README.md': 'x\n', 'src/a.js': 'a0' },
+    storyFiles: { 'src/a.js': 'story' },
+    baseFiles: { 'src/a.js': 'main' },
+  });
+  let secondFailure = null;
+  const agent = fakeAgent([
+    writes({ 'src/b.js': 'unrelated' }),
+    async (a) => {
+      secondFailure = read(a.worktreePath, '.define/failure.md');
+      return writes({ 'src/a.js': 'resolved' })(a);
+    },
+  ]);
+  t.args.gemini = agent;
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.status, 'verified', JSON.stringify(result));
+  assert.deepStrictEqual(stagesOf(agent), ['repair', 'repair', 'review']);
+  assert.match(secondFailure, /conflict markers left in src\/a\.js/);
+  assert.strictEqual(parentsOfTip(t), 2);
+  assert.strictEqual(git(['show', `${t.branchName}:src/b.js`], t.originPath), 'unrelated', 'the first round is part of the merge');
+});
+
+test('verify: conflict in a protected path is needs-human without an agent run', async () => {
+  const t = makeVerifyStory({
+    files: { 'README.md': 'x\n', 'build.config.js': 'v1' },
+    repo: { protectedPaths: ['build.config.js'] },
+    storyFiles: { 'build.config.js': 'story' },
+    baseFiles: { 'build.config.js': 'main' },
+  });
+  const inProgress = [];
+  const addLabel = t.trello.addLabelToCard;
+  t.trello.addLabelToCard = async (...a) => {
+    inProgress.push(mergeInProgress(t));
+    return addLabel(...a);
+  };
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.failureClass, 'needs-human');
+  assert.strictEqual(t.args.gemini.calls.length, 0);
+  assert.deepStrictEqual(inProgress, [false], 'no merge in progress in the kept state');
+  assert.strictEqual(parentsOfTip(t), 1, 'nothing of the merge was pushed');
+  assert.match(comments(t)[0], /conflict with main in protected path build\.config\.js/);
+});
+
+test('verify: check red after merge and base red -> base-red', async () => {
+  const t = makeVerifyStory({ storyRed: () => true, baseRed: true });
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.failureClass, 'base-red');
+  assert.strictEqual(t.args.gemini.calls.length, 0);
+  assert.ok(labels(t).includes('ai-blocked:base-red'));
+});
+
+test('verify: findings are fixed even when the gates used both rounds', async () => {
+  const t = makeVerifyStory({ storyRed: (n) => n <= 2 });
+  const agent = fakeAgent([writes({}), writes({}), writes(ONE_FINDING), writes({ 'src/a.js': 'fixed' })]);
+  t.args.gemini = agent;
+  const result = await runVerifyStage(t.args);
+  assert.deepStrictEqual(stagesOf(agent), ['repair', 'repair', 'review', 'fix']);
+  assert.strictEqual(result.status, 'verified', JSON.stringify(result));
+  assert.strictEqual(git(['show', `${t.branchName}:src/a.js`], t.originPath), 'fixed');
+  assert.match(git(['log', '--format=%s', t.branchName], t.originPath), /fix\(acme-app\): address review findings for #7/);
+  assert.strictEqual(t.commands.filter((c) => c.command === 'chk' && !c.base).length, 4, 'three before the review, one after the fix');
+});
+
+test('verify: gates run again after the fix with one round of their own', async () => {
+  const once = makeVerifyStory({ storyRed: (n) => n === 2 });
+  const agent = fakeAgent([writes(ONE_FINDING), writes({ 'src/a.js': 'fixed' }), writes({ 'src/a.js': 'repaired' })]);
+  once.args.gemini = agent;
+  const ok = await runVerifyStage(once.args);
+  assert.deepStrictEqual(stagesOf(agent), ['review', 'fix', 'repair']);
+  assert.strictEqual(ok.status, 'verified', JSON.stringify(ok));
+
+  const twice = makeVerifyStory({ storyRed: (n) => n >= 2 });
+  const agent2 = fakeAgent([writes(ONE_FINDING), writes({ 'src/a.js': 'fixed' }), writes({ 'src/a.js': 'repaired' })]);
+  twice.args.gemini = agent2;
+  const red = await runVerifyStage(twice.args);
+  assert.deepStrictEqual(stagesOf(agent2), ['review', 'fix', 'repair']);
+  assert.strictEqual(red.failureClass, 'story-red');
+  assert.ok(labels(twice).includes('ai-verify-failed'));
+});
+
+test('verify: a failing gh pr create keeps the work and shows the cause', async () => {
+  const t = makeVerifyStory({
+    gh: (args) => (args[0] === 'pr' && args[1] === 'create'
+      ? { status: 1, stdout: '', stderr: 'GraphQL: No commits between main and sdlc/7-x' }
+      : null),
+  });
+  t.args.gemini = fakeAgent([writes({ ...NO_FINDINGS, '.define/mr.md': 'PR BODY MARKER' })]);
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.failureClass, 'harness');
+  assert.strictEqual(t.ghCalls.filter((a) => a[0] === 'pr' && a[1] === 'create').length, 2, 'tried twice');
+  const posted = comments(t);
+  assert.strictEqual(posted.length, 1);
+  assert.match(posted[0], /No commits between/);
+  assert.doesNotMatch(posted[0], /PR BODY MARKER/);
+  assert.ok(git(['branch', '--list', t.branchName], t.originPath).trim(), 'origin has the branch');
+  assert.ok(!labels(t).includes('ai-verified'));
+});
+
+test('verify: a green story opens the PR with the body from mr.md and moves the card', async () => {
+  const t = makeVerifyStory();
+  t.args.gemini = fakeAgent([writes({ ...NO_FINDINGS, '.define/mr.md': 'Summary of the change' })]);
+  let body = null;
+  const inner = t.args.gh.execFn;
+  t.args.gh.execFn = (bin, args, opts) => {
+    if (bin === 'gh' && args[0] === 'pr' && args[1] === 'create') body = fs.readFileSync(args[args.indexOf('--body-file') + 1], 'utf8');
+    return inner(bin, args, opts);
+  };
+  const result = await runVerifyStage(t.args);
+  assert.deepStrictEqual(result, { status: 'verified', route: 'route:human', branchName: t.branchName });
+  assert.strictEqual(body, 'Summary of the change');
+  assert.ok(labels(t).includes('ai-verified'));
+  assert.ok(labels(t).includes('route:human'));
+  const move = t.trello.calls.find((c) => c[0] === 'moveCardToList');
+  assert.strictEqual(move[2], t.config.trello.lists.verified);
+  const ready = comments(t).find((c) => c.startsWith('**AI Agent — Ready to Test (#7)**'));
+  assert.match(ready, /PR\(s\): https:\/\/github\.example\/acme\/acme-app\/pull\/1/);
+  assert.doesNotMatch(ready, /Restored after review/);
+  const uploads = t.trello.calls.filter((c) => c[0] === 'uploadAttachment').map((c) => c[2]);
+  assert.ok(uploads.includes('evidence-verify-7.md'));
+});
+
+test('verify: e2e-all runs with the gate environment before the review', async () => {
+  const t = makeVerifyStory({ repo: { e2eCommand: 'e2e' } });
+  const order = [];
+  t.args.gemini = fakeAgent([async (a) => {
+    order.push('review');
+    return writes(NO_FINDINGS)(a);
+  }]);
+  const inner = t.args.runCmd;
+  t.args.runCmd = async (command, ...rest) => {
+    order.push(command);
+    return inner(command, ...rest);
+  };
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.status, 'verified');
+  assert.deepStrictEqual(order, ['chk', 'e2e', 'review']);
+  const e2e = t.commands.find((c) => c.command === 'e2e');
+  const evidenceDir = path.join(t.worktreePath, '.define', 'evidence');
+  assert.deepStrictEqual(e2e.env, { CI: '1', SDLC_CARD: '7', SDLC_STORY_SLUG: '7-add-login', SDLC_EVIDENCE_DIR: evidenceDir });
+  assert.strictEqual(e2e.timeoutMs, 15 * 60 * 1000);
+});
+
+test('verify: with autoMerge each specialist votes read-only on the final tree', async () => {
+  const t = makeVerifyStory({ repo: { autoMerge: true }, cardLabels: ['decision:fix'] });
+  const vote = (aspect) => writes({ '.define/route.json': JSON.stringify({ aspect, verdict: 'merge' }), 'src/a.js': `changed by ${aspect}` });
+  const agent = fakeAgent([writes(NO_FINDINGS), vote('spec'), vote('security'), vote('scope'), vote('ux')]);
+  t.args.gemini = agent;
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.route, 'route:agent', JSON.stringify(result));
+  assert.deepStrictEqual(stagesOf(agent), ['review', 'route', 'route', 'route', 'route']);
+  assert.strictEqual(git(['show', `${t.branchName}:src/a.js`], t.originPath), 'story');
+  const create = t.ghCalls.find((a) => a[0] === 'pr' && a[1] === 'create');
+  assert.strictEqual(create[create.indexOf('--label') + 1], 'route:agent');
 });
