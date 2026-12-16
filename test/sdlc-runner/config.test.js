@@ -57,6 +57,19 @@ test('top-level overrides and a numeric maxRepairRounds', () => {
   assert.strictEqual(cfg.projects['acme-app'].checkTimeoutMinutes, 5);
 });
 
+test('healthTimeoutSeconds 0 is kept; missing or null is 180', () => {
+  const cfg = load({
+    projects: {
+      zero: { repoPath: './zero', healthTimeoutSeconds: 0 },
+      missing: { repoPath: './missing' },
+      empty: { repoPath: './empty', healthTimeoutSeconds: null },
+    },
+  });
+  assert.strictEqual(cfg.projects.zero.healthTimeoutSeconds, 0);
+  assert.strictEqual(cfg.projects.missing.healthTimeoutSeconds, 180);
+  assert.strictEqual(cfg.projects.empty.healthTimeoutSeconds, 180);
+});
+
 test('getRepairRounds uses the stage value, else default', () => {
   const cfg = load({
     maxRepairRounds: { default: 2, verify: 1 },

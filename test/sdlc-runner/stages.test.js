@@ -1066,6 +1066,81 @@ test('release: a failed deploy command rolls back too', async () => {
   assert.strictEqual(t.trello.calls.filter((c) => c[0] === 'createCard').length, 1);
 });
 
+test('release: a clone whose base is ahead of origin is class environment and nothing is deployed', async () => {
+  const t = makeDeployStory({ repoKeys: ['a', 'b'] });
+  const r = t.fixtures.b.repoPath;
+  write(r, 'local.txt', 'never pushed\n');
+  git(['add', 'local.txt'], r);
+  git(['commit', '-m', 'local only'], r);
+  const head = git(['rev-parse', 'HEAD'], r);
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.failureClass, 'environment', JSON.stringify(result));
+  assert.match(result.error, /the clone of b has commits not on origin\/main/);
+  assert.ok(labels(t).includes('ai-blocked:env'));
+  assert.deepStrictEqual(deploys(t), []);
+  assert.strictEqual(git(['rev-parse', 'HEAD'], r), head, 'the local commit is kept');
+});
+
+test('release: healthTimeoutSeconds 0 probes once and rolls back', async () => {
+  let probes = 0;
+  const t = makeDeployStory({
+    project: { healthTimeoutSeconds: 0 },
+    health: async () => ({ ok: ++probes > 1, status: 503 }),
+  });
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'rolled-back', JSON.stringify(result));
+  assert.strictEqual(probes, 1);
+  assert.deepStrictEqual(t.slept, []);
+  assert.ok(t.commands.some((c) => c.command === 'rollback.sh'));
+});
+
+const releaseFailedComments = (t) => comments(t).filter((c) => c.startsWith('**AI Agent — Release failed'));
+
+test('release: a Trello error after a green deploy is not a failed release', async () => {
+  const t = makeDeployStory();
+  t.trello.failNext('addLabelToCard', new Error('Trello 500'));
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'released', JSON.stringify(result));
+  assert.match(result.cardUpdateFailed, /Trello 500/);
+  assert.strictEqual(deploys(t).length, 1);
+  assert.ok(!labels(t).includes('ai-release-failed'));
+  assert.deepStrictEqual(releaseFailedComments(t), []);
+  const posted = comments(t);
+  assert.strictEqual(posted.length, 1);
+  assert.match(posted[0], /The release went out and all health checks passed/);
+  assert.match(posted[0], /label `released`/);
+  assert.match(posted[0], new RegExp(`list \`${t.config.trello.lists.staging}\``));
+  assert.doesNotMatch(posted[0], /run the release again/i);
+});
+
+test('release: with Trello unreachable after a green deploy the report is kept as pending', async () => {
+  const t = makeDeployStory();
+  t.trello.failNext('addLabelToCard', new Error('ECONNRESET'));
+  t.trello.failNext('addComment', new Error('ECONNRESET'));
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'released', JSON.stringify(result));
+  assert.strictEqual(deploys(t).length, 1);
+  const pending = t.state.getPendingReports().find((r) => r.cardId === t.card.id);
+  assert.ok(pending, JSON.stringify(t.state.getPendingReports()));
+  assert.deepStrictEqual(pending.labels, ['released']);
+  assert.match(pending.comment, /The release went out and all health checks passed/);
+});
+
+test('release: a Trello error after the rollback ran says so and invites nothing again', async () => {
+  const t = makeDeployStory({ project: { healthTimeoutSeconds: 0 }, health: async () => ({ ok: false, status: 503 }) });
+  t.trello.failNext('createCard', new Error('Trello 500'));
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'rolled-back', JSON.stringify(result));
+  assert.match(result.cardUpdateFailed, /Trello 500/);
+  assert.strictEqual(deploys(t).length, 1);
+  assert.strictEqual(t.commands.filter((c) => c.command === 'rollback.sh').length, 1);
+  assert.deepStrictEqual(releaseFailedComments(t), []);
+  const posted = comments(t);
+  assert.strictEqual(posted.length, 1);
+  assert.match(posted[0], /The rollback already ran/);
+  assert.doesNotMatch(posted[0], /run the release again|remove the .* label/i);
+});
+
 test('release: dryRun deploys nothing and writes nothing', async () => {
   const t = makeDeployStory({ dryRun: true });
   const before = git(['rev-parse', 'HEAD'], t.fixtures.a.repoPath);

@@ -123,7 +123,8 @@ function loadConfig(configPath) {
       e2eCommand: proj.e2eCommand || null,
       deployCommand,
       deployRepo,
-      healthTimeoutSeconds: Number(proj.healthTimeoutSeconds || 180),
+      // 0 means one probe, no wait; only a missing value gets the default.
+      healthTimeoutSeconds: proj.healthTimeoutSeconds === undefined || proj.healthTimeoutSeconds === null ? 180 : Number(proj.healthTimeoutSeconds),
       deployPreflight: Array.isArray(proj.deployPreflight) ? proj.deployPreflight : [],
       setupCommand: proj.setupCommand || null,
       preflight: Array.isArray(proj.preflight) ? proj.preflight : [],

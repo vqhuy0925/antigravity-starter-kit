@@ -191,7 +191,37 @@ function bringClonesToBase(gh, proj) {
     } catch (err) {
       throw environmentFailure(`cannot fast-forward ${base} to origin/${base} in the clone of ${repo.key} (${cwd})`, err);
     }
+    // A fast-forward succeeds when the local base already contains origin: commits never pushed would ship.
+    const head = gh.git(['rev-parse', 'HEAD'], cwd);
+    const remote = gh.git(['rev-parse', `origin/${base}`], cwd);
+    if (head !== remote) {
+      throw new StageFailure({
+        failureClass: 'environment',
+        cause: `the clone of ${repo.key} has commits not on origin/${base} (${cwd}); push them through a pull request or remove them`,
+        output: `HEAD ${head}\norigin/${base} ${remote}`,
+      });
+    }
   }
+}
+
+/**
+ * After the deploy (or the rollback) ran, a Trello error must never read as a release to run again:
+ * post `comment` alone, or keep it with `labels` as a pending report when Trello cannot be reached.
+ */
+async function reportCardUpdateFailure({ card, trello, state, labels, comment }) {
+  try {
+    await trello.addComment(card.id, comment);
+  } catch (_) {
+    try {
+      state.addPendingReport(card.id, { labels, comment });
+    } catch (__) {
+      // Nowhere left to record it; the result still says the card update failed.
+    }
+  }
+}
+
+function errorText(err) {
+  return err && err.message ? err.message : String(err);
 }
 
 function commandWhy(res) {
@@ -199,7 +229,7 @@ function commandWhy(res) {
 }
 
 /** Step 6: today's rollback, incident card, labels and Telegram, after a failed deploy or health check. */
-async function rollBack({ card, config, trello, telegram, proj, exec, deployEnv, changedList, kind, failures }) {
+async function rollBack({ card, config, trello, state, telegram, proj, exec, deployEnv, changedList, kind, failures }) {
   let rollbackNote = 'No rollbackCommand configured.';
   if (proj.rollbackCommand) {
     const command = proj.rollbackCommand.replace(/\{changedRepos\}/g, changedList);
@@ -209,18 +239,40 @@ async function rollBack({ card, config, trello, telegram, proj, exec, deployEnv,
   }
   const what = kind === 'health' ? 'Health check failures' : 'Deploy failure';
   const incidentList = config.trello.lists.backlog || config.trello.lists.operate;
-  await trello.addLabelToCard(card.id, 'release-failed', 'red');
-  await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
-  const incidentCard = await trello.createCard({
-    listName: incidentList,
-    name: `Incident: Staging release #${card.idShort} ${kind === 'health' ? 'failed health checks' : 'failed to deploy'}`,
-    desc: `Project: ${proj.name}\nFailures:\n- ${failures.join('\n- ')}\n\n${rollbackNote}`,
-    labels: ['incident', `project:${proj.name}`],
-  });
-  await trello.addComment(
-    card.id,
-    `**AI Agent — Staging Release Failed (#${card.idShort})**\n\n${what}: ${failures.join('; ')}\n${rollbackNote}`
-  );
+  const incidentName = `Incident: Staging release #${card.idShort} ${kind === 'health' ? 'failed health checks' : 'failed to deploy'}`;
+  let incidentCard = null;
+  try {
+    await trello.addLabelToCard(card.id, 'release-failed', 'red');
+    await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
+    incidentCard = await trello.createCard({
+      listName: incidentList,
+      name: incidentName,
+      desc: `Project: ${proj.name}\nFailures:\n- ${failures.join('\n- ')}\n\n${rollbackNote}`,
+      labels: ['incident', `project:${proj.name}`],
+    });
+    await trello.addComment(
+      card.id,
+      `**AI Agent — Staging Release Failed (#${card.idShort})**\n\n${what}: ${failures.join('; ')}\n${rollbackNote}`
+    );
+  } catch (err) {
+    const cardUpdateFailed = errorText(err);
+    await reportCardUpdateFailure({
+      card,
+      trello,
+      state,
+      labels: ['release-failed', 'ai-release-failed'],
+      comment: [
+        `**AI Agent — Staging Release Failed (#${card.idShort}), card not updated**`,
+        '',
+        `${what}: ${failures.join('; ')}`,
+        rollbackNote,
+        '',
+        `The rollback already ran; only the card update failed (${cardUpdateFailed}). Do not deploy or roll back again.`,
+        `Set by hand: labels \`release-failed\` and \`ai-release-failed\`, and an incident card "${incidentName}" in \`${incidentList}\`.`,
+      ].join('\n'),
+    });
+    return { status: 'rolled-back', failures, cardUpdateFailed };
+  }
   if (telegram && telegram.isConfigured()) {
     await telegram.notifyHumanGate({
       card: incidentCard || card,
@@ -241,7 +293,7 @@ function logPathFor(config, card, name) {
 }
 
 /** Steps 1 to 6 of the release, with the claim held. Throws StageFailure for the failure report. */
-async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, dryRun, proj, exec, sleep }) {
+async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, dryRun, proj, exec, sleep, state }) {
   if (!proj.deployCommand) {
     throw new StageFailure({ failureClass: 'harness', cause: `No deployCommand configured for project '${proj.name}'` });
   }
@@ -277,7 +329,7 @@ async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, d
   const timeoutMs = (config.deployTimeoutMinutes || 30) * 60 * 1000;
   const deployLog = logPathFor(config, card, 'deploy');
   const deployRes = await exec(command, cwd, timeoutMs, deployEnv, deployLog);
-  const rollbackArgs = { card, config, trello, telegram, proj, exec, deployEnv, changedList };
+  const rollbackArgs = { card, config, trello, state, telegram, proj, exec, deployEnv, changedList };
   if (!deployRes.ok) {
     if (deployRes.startFailed) {
       // Nothing was deployed: no rollback, the machine is fixed first.
@@ -292,20 +344,39 @@ async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, d
     return rollBack({ ...rollbackArgs, kind: 'deploy', failures: [`deployCommand ${commandWhy(deployRes)}: ${text.slice(-500)}`] });
   }
 
-  const timeoutSeconds = proj.healthTimeoutSeconds === undefined ? 180 : Number(proj.healthTimeoutSeconds);
+  // loadConfig fills this in; a project object built by hand may lack it.
+  const timeoutSeconds = proj.healthTimeoutSeconds == null ? 180 : Number(proj.healthTimeoutSeconds);
   const healthFailures = await probeHealthChecks(proj.healthChecks || [], fetchImpl, { timeoutSeconds, sleep });
   if (healthFailures.length > 0) {
     return rollBack({ ...rollbackArgs, kind: 'health', failures: healthFailures });
   }
 
-  saveReleaseState(config, proj.name, {
-    cardId: card.id,
-    idShort: card.idShort,
-    releasedAt: new Date().toISOString(),
-  });
-  await trello.addLabelToCard(card.id, 'released', 'green');
-  await trello.moveCardToList(card.id, config.trello.lists.staging);
-  await trello.addComment(card.id, `**AI Agent — Deployed to Staging (#${card.idShort})**\n\nAll health checks passed.`);
+  // The release went out and is healthy: from here on a failure is only bookkeeping.
+  try {
+    saveReleaseState(config, proj.name, {
+      cardId: card.id,
+      idShort: card.idShort,
+      releasedAt: new Date().toISOString(),
+    });
+    await trello.addLabelToCard(card.id, 'released', 'green');
+    await trello.moveCardToList(card.id, config.trello.lists.staging);
+    await trello.addComment(card.id, `**AI Agent — Deployed to Staging (#${card.idShort})**\n\nAll health checks passed.`);
+  } catch (err) {
+    const cardUpdateFailed = errorText(err);
+    await reportCardUpdateFailure({
+      card,
+      trello,
+      state,
+      labels: ['released'],
+      comment: [
+        `**AI Agent — Deployed to Staging (#${card.idShort}), card not updated**`,
+        '',
+        `The release went out and all health checks passed. Only the card update failed (${cardUpdateFailed}).`,
+        `Set by hand: label \`released\`, and move the card to list \`${config.trello.lists.staging}\`. Do not deploy again.`,
+      ].join('\n'),
+    });
+    return { status: 'released', cardUpdateFailed };
+  }
   if (telegram && telegram.isConfigured()) {
     await telegram.sendMessage(`🚀 [#${card.idShort}] Deployed ${proj.name} to Staging — all health checks passed.`).catch(() => {});
   }
