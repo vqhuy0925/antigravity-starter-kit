@@ -5,14 +5,25 @@ const { getCardProject, NO_OPEN_QUESTIONS_MARKER } = require('../lib/trello');
 const { getProjectConfig, getStageModel } = require('../lib/config');
 const { loadRoles, getProjectRoles } = require('../lib/policy');
 const { prepareStageWorkspace } = require('../lib/gemini');
-const { verifyWorktreeRails, commitAsAiAgent } = require('../lib/rails');
-const { getStoryBranch, getStoryFolderName, readOptionalFile, resolveSkillDir } = require('./common');
+const {
+  getStoryBranch,
+  getStoryFolderName,
+  readOptionalFile,
+  resolveSkillDir,
+  getWorkspaceDocsDir,
+  getReposContext,
+  createProjectWorktrees,
+  removeProjectWorktrees,
+  verifyProjectRails,
+  commitAndPushWorktrees,
+} = require('./common');
 
 /**
- * Define stage: Idea -> Defined
- * Generates intent.md, questions.md, and .define/comment.md via Gemini CLI.
+ * Define stage: To Do/Idea -> Doing/Defined
+ * Generates intent.md, questions.md, and .define/comment.md via Antigravity CLI (`agy`).
+ * Supports both single-repo and multi-repo projects (e.g. acme-app with backend + ui).
  */
-async function runDefineStage({ card, config, trello, gh, gemini, dryRun = false }) {
+async function runDefineStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false }) {
   const claimed = await trello.claimCard(card, 'define', dryRun);
   if (!claimed) return { status: 'skipped', reason: 'already claimed or failed' };
 
@@ -22,13 +33,16 @@ async function runDefineStage({ card, config, trello, gh, gemini, dryRun = false
   const branchName = getStoryBranch(config, card);
   const storySlug = getStoryFolderName(card);
   const worktreePath = path.join(config.worktreeRoot, `${card.idShort}-define`);
+  const workspaceDocsDir = getWorkspaceDocsDir(proj);
+  const reposContext = getReposContext(proj);
 
   try {
-    gh.createWorktree({
-      repoPath: proj.repoPath,
+    const worktrees = createProjectWorktrees({
+      gh,
+      proj,
       worktreePath,
       branchName,
-      baseBranch: proj.baseBranch,
+      fromOrigin: true,
     });
 
     prepareStageWorkspace({
@@ -38,53 +52,59 @@ async function runDefineStage({ card, config, trello, gh, gemini, dryRun = false
         'card.json': card,
         'context.json': {
           project: proj.name,
-          docsDir: proj.docsDir,
+          docsDir: workspaceDocsDir,
           storySlug,
           branchName,
           roles,
+          ...(reposContext ? { repos: reposContext } : {}),
         },
       },
     });
 
     const runRes = await gemini.runStage({ stage: 'define', worktreePath, cardId: card.idShort });
     if (runRes.exitCode !== 0 || runRes.timedOut) {
-      throw new Error(`Gemini define run failed (exit ${runRes.exitCode}, timedOut=${runRes.timedOut})`);
+      throw new Error(`Agent (${config.cli || 'agy'}) define run failed (exit ${runRes.exitCode}, timedOut=${runRes.timedOut})`);
     }
 
-    const changedFiles = gh.getChangedFiles(worktreePath);
-    const railCheck = verifyWorktreeRails({
-      worktreePath,
-      changedFiles,
-      stage: 'define',
-      docsDir: proj.docsDir,
-      storySlug,
-    });
+    const railCheck = verifyProjectRails({ gh, proj, worktrees, stage: 'define', storySlug });
     if (!railCheck.ok) {
       throw new Error(`Rails rejected define output: ${railCheck.violations.join('; ')}`);
     }
 
     const commentText = readOptionalFile(path.join(worktreePath, '.define/comment.md')) ||
       `**AI Agent — Define (#${card.idShort})**\n\nDrafted \`intent.md\` and \`questions.md\` on branch \`${branchName}\`.`;
-    const questionsText = readOptionalFile(path.join(worktreePath, proj.docsDir, storySlug, 'questions.md')) || '';
+    const questionsText = readOptionalFile(path.join(worktreePath, workspaceDocsDir, storySlug, 'questions.md')) || '';
     const hasOpenQuestions = /^###\s+Q-\d+.*\bopen:/m.test(questionsText);
     const finalComment = hasOpenQuestions ? commentText : `${commentText}\n\n${NO_OPEN_QUESTIONS_MARKER}`;
 
     if (!dryRun) {
-      commitAsAiAgent({
-        ghClient: gh,
-        worktreePath,
+      commitAndPushWorktrees({
+        gh,
+        worktrees,
+        branchName,
         message: `docs(${proj.name}): define #${card.idShort} ${storySlug}`,
         model: getStageModel(config, 'define'),
         harnessVersion: config.harnessVersion,
         runBy: config.runBy,
+        cli: config.cli,
       });
-      gh.pushBranch(worktreePath, branchName);
       await trello.addComment(card.id, finalComment);
       await trello.addLabelToCard(card.id, 'ai-defined', 'green');
       if (!card.labels?.some((l) => l.name.startsWith('project:'))) {
         await trello.addLabelToCard(card.id, `project:${proj.name}`, 'blue');
       }
       await trello.moveCardToList(card.id, config.trello.lists.defined);
+
+      if (hasOpenQuestions && telegram && telegram.isConfigured()) {
+        await telegram.notifyHumanGate({
+          card,
+          stage: 'define',
+          project: proj.name,
+          title: `Define needs answers: ${card.name}`,
+          body: commentText,
+          hint: `Reply to this message (or send "#${card.idShort} <your answers>") to continue to Design.`,
+        }).catch(() => {});
+      }
     }
 
     return { status: 'defined', branchName, hasOpenQuestions };
@@ -96,7 +116,7 @@ async function runDefineStage({ card, config, trello, gh, gemini, dryRun = false
     return { status: 'failed', error: err.message };
   } finally {
     await trello.releaseClaim(card.id, 'define', dryRun).catch(() => {});
-    gh.removeWorktree(proj.repoPath, worktreePath);
+    removeProjectWorktrees({ gh, proj, worktreePath });
   }
 }
 

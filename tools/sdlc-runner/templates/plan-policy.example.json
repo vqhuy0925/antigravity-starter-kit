@@ -14,19 +14,31 @@
       "*session*",
       "*crypto*",
       "*password*",
-      "*token*"
+      "*token*",
+      "*jwt*",
+      "*.pem"
     ],
     "schema": [
       "*migration*",
+      "*changeLog*",
       "*.sql",
       "*prisma/schema*"
     ]
   },
   "projects": {
-    "dental-crm": {
+    "acme-backend": {
       "personal-data": [
-        "*patient*",
+        "*customer*",
         "*medical*"
+      ]
+    },
+    "acme-ui": {
+      "personal-data": [
+        "*customer*",
+        "*medical*"
+      ],
+      "build-config": [
+        "quasar.config.ts"
       ]
     }
   }

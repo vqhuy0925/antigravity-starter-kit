@@ -1,6 +1,6 @@
 # AI Working Agreement (Level 4)
 
-What the Gemini SDLC runner may do without a person, one kind of work at a time. Everything else waits for a person on Trello or GitHub.
+What the Antigravity (`agy`) SDLC runner may do without a person, one kind of work at a time. Everything else waits for a person on Trello or GitHub.
 
 ## Freed: a defect fix the PO decided (`decision:fix`)
 

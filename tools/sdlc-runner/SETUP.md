@@ -1,6 +1,6 @@
-# Set Up the Level 4 Gemini SDLC Runner
+# Set Up the Level 4 Antigravity (`agy`) SDLC Runner
 
-A one-time setup (~15 minutes) to run the autonomous Level 4 SDLC loop on your machine using **Gemini CLI**, **Trello** (stage board & human approvals), and **GitHub** (`gh` CLI for branches & PRs), targeting **`dental-crm`** (or any other repository). For the runner overview, see [README.md](README.md).
+A one-time setup (~15 minutes) to run the autonomous Level 4 SDLC loop on your machine using **Antigravity CLI (`agy`)**, **Trello** (stage board & human approvals), and **GitHub** (`gh` CLI for branches & PRs), targeting **`acme-app`** (`acme-backend` + `acme-ui`) or any other repository. For the runner overview, see [README.md](README.md).
 
 ## Prerequisites
 
@@ -9,16 +9,24 @@ A one-time setup (~15 minutes) to run the autonomous Level 4 SDLC loop on your m
 | Node.js 18+ | `node -v` |
 | Git | `git --version` |
 | GitHub CLI (`gh`), logged in | `gh auth status` |
-| Gemini CLI (`@google/gemini-cli`), logged in | `gemini --version` |
+| Antigravity CLI (`agy`), logged in | `agy --version` |
 | Trello account & board | Have your Trello API key, token, and board ID ready |
-| Staging runtime (for Deploy stage, e.g. Docker Compose) | `docker compose version` |
+| Staging runtime (optional, for Deploy stage) | `docker compose version` |
 
-If you haven't installed Gemini CLI yet:
+### Install Antigravity CLI (`agy`)
 
-```bash
-npm install -g @google/gemini-cli
-gemini   # complete login in your terminal (or set GEMINI_API_KEY)
+```powershell
+# Windows PowerShell
+irm https://antigravity.google/cli/install.ps1 | iex
 ```
+
+Restart your terminal, then sign in once interactively (required before headless `-p` runs):
+
+```powershell
+agy
+```
+
+> **Enterprise Gemini Code Assist users:** If you prefer `@google/gemini-cli` (`gemini`) with `GEMINI_API_KEY` or an enterprise Code Assist license, set `"cli": "gemini"` in `sdlc-level4.config.json`.
 
 ---
 
@@ -26,12 +34,13 @@ gemini   # complete login in your terminal (or set GEMINI_API_KEY)
 
 In your own terminal (never paste tokens into chat):
 
-```bash
+```powershell
+winget install GitHub.cli   # if not installed yet
 gh auth login
 gh auth status
 ```
 
-Ensure the authenticated account has permission to push `sdlc/*` and `harness/*` branches and open Pull Requests on your target repository (e.g. `dental-crm`).
+Ensure the authenticated account has permission to push `sdlc/*` and `harness/*` branches and open Pull Requests on your target repositories.
 
 ---
 
@@ -59,15 +68,19 @@ export TRELLO_TOKEN="<your-token>"
 
 ---
 
-## 3. Create a Dedicated Clone for the Runner
+## 3. Create Dedicated Clones for the Runner
 
-Because the runner fetches, creates worktrees, and runs checks automatically, use a separate clone from the one you actively code in:
+Because the runner fetches, creates worktrees, and runs checks automatically, use separate clones from the workspace you actively code in:
 
 ```powershell
-$runnerHome = 'C:\sdlc-runner'
-git clone https://github.com/<org>/dental-crm.git "$runnerHome\dental-crm"
-git -C "$runnerHome\dental-crm" checkout develop
-git -C "$runnerHome\dental-crm" push --dry-run origin HEAD
+$runnerHome = 'D:\Dev\sdlc-runner'
+New-Item -ItemType Directory -Force -Path "$runnerHome\repos"
+
+git clone https://github.com/<org>/acme-backend.git "$runnerHome\repos\acme-backend"
+git clone https://github.com/<org>/acme-ui.git "$runnerHome\repos\acme-ui"
+
+git -C "$runnerHome\repos\acme-backend" push --dry-run origin HEAD
+git -C "$runnerHome\repos\acme-ui" push --dry-run origin HEAD
 ```
 
 ---
@@ -77,7 +90,6 @@ git -C "$runnerHome\dental-crm" push --dry-run origin HEAD
 Copy the starter templates into your runner home directory (keep config files with local paths out of git):
 
 ```powershell
-New-Item -ItemType Directory -Force -Path $runnerHome
 Copy-Item tools/sdlc-runner/templates/config.example.json "$runnerHome\sdlc-level4.config.json"
 Copy-Item tools/sdlc-runner/templates/plan-policy.example.json "$runnerHome\plan-policy.json"
 Copy-Item tools/sdlc-runner/templates/roles.example.json "$runnerHome\roles.json"
@@ -88,18 +100,20 @@ Edit `sdlc-level4.config.json` and update:
 | Key | Value |
 |---|---|
 | `runBy` | Your GitHub username |
+| `cli` | `"agy"` (default) or `"gemini"` |
+| `model` / `stageModels` | Leave `null` / `{}` to use your default `agy` model, or set exact model names from `agy models` |
 | `buildAuthors` | Trello usernames allowed to trigger unattended Build |
 | `releaseAuthorizers` | Trello usernames allowed to approve `release:approved` |
 | `trello.boardId` | Your Trello Board ID from Step 2 |
-| `worktreeRoot`, `logDir`, `releaseRoot` | Paths inside `$runnerHome` (e.g. `./worktrees`, `./logs`, `./releases`) |
-| `projects.dental-crm.repoPath` | Path to the dedicated clone from Step 3 |
-| `projects.dental-crm.baseBranch` | Base branch (e.g. `develop` or `main`) |
-| `projects.dental-crm.checkCommand` | Command the runner verifies after Build (e.g. `npm test`) |
-| `projects.dental-crm.deployCommand` | Command that deploys staging (e.g. `docker compose -f docker-compose.staging.yml up -d --build`) |
-| `projects.dental-crm.rollbackCommand` | Command run automatically if post-deploy health checks fail |
-| `projects.dental-crm.healthChecks` | Array of `{ "url": "http://localhost:3000/api/health" }` endpoints |
+| `worktreeRoot`, `logDir`, `releaseRoot` | Paths inside `$runnerHome` (e.g. `./.sdlc-worktrees`, `./.sdlc-logs`, `./.sdlc-releases`) |
+| `projects.<name>.repoPath` | Path to each dedicated clone from Step 3 |
+| `projects.<name>.baseBranch` | Base branch (`main` for `acme-backend` and `acme-ui`) |
+| `projects.<name>.checkCommand` | Verification command (`.\gradlew.bat test` for backend; `npm run lint && npm run test:unit` for UI) |
+| `projects.<name>.deployCommand` | Staging deploy command (or `null` while running Define → Verify only) |
+| `projects.<name>.rollbackCommand` | Command run automatically if post-deploy health checks fail |
+| `projects.<name>.healthChecks` | Array of `{ "url": "http://localhost:8092/..." }` endpoints |
 
-Update `roles.json` with your `PO`, `Dev`, `QE`, and `Govern` usernames, and review `plan-policy.json` (which defaults to escalating `*patient*` and `*medical*` files for `dental-crm`).
+Update `roles.json` with your `PO`, `Dev`, `QE`, and `Govern` usernames, and review `plan-policy.json` (which escalates `*customer*`, `*medical*`, `*changeLog*`, `*jwt*`, and `quasar.config.ts` by default).
 
 ---
 
@@ -107,14 +121,14 @@ Update `roles.json` with your `PO`, `Dev`, `QE`, and `Govern` usernames, and rev
 
 Verify all CLIs, credentials, and target paths:
 
-```bash
-node tools/sdlc-runner/cli.js doctor --config C:\sdlc-runner\sdlc-level4.config.json
+```powershell
+node tools/sdlc-runner/cli.js doctor --config D:\Dev\sdlc-runner\sdlc-level4.config.json
 ```
 
 Run a safe dry-run poll (no Trello edits, pushes, or deploys):
 
-```bash
-node tools/sdlc-runner/cli.js watch --config C:\sdlc-runner\sdlc-level4.config.json --dry-run
+```powershell
+node tools/sdlc-runner/cli.js watch --config D:\Dev\sdlc-runner\sdlc-level4.config.json --dry-run
 ```
 
 ---
@@ -123,14 +137,14 @@ node tools/sdlc-runner/cli.js watch --config C:\sdlc-runner\sdlc-level4.config.j
 
 Run continuously in a terminal (polls every `pollIntervalMinutes`, default 15):
 
-```bash
-node tools/sdlc-runner/cli.js loop --config C:\sdlc-runner\sdlc-level4.config.json
+```powershell
+node tools/sdlc-runner/cli.js loop --config D:\Dev\sdlc-runner\sdlc-level4.config.json
 ```
 
 Or run a single stage manually for one card:
 
-```bash
-node tools/sdlc-runner/cli.js run --stage define --card <cardId> --config C:\sdlc-runner\sdlc-level4.config.json
+```powershell
+node tools/sdlc-runner/cli.js run --stage define --card <cardId> --config D:\Dev\sdlc-runner\sdlc-level4.config.json
 ```
 
 ### Windows Task Scheduler (Optional)
@@ -139,7 +153,7 @@ To run one poll every 15 minutes automatically on Windows:
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute 'node' `
-  -Argument '"C:\Learn\antigravity-starter-kit\tools\sdlc-runner\cli.js" watch --config "C:\sdlc-runner\sdlc-level4.config.json"'
+  -Argument '"D:\Dev\Project\antigravity-starter-kit\tools\sdlc-runner\cli.js" watch --config "D:\Dev\sdlc-runner\sdlc-level4.config.json"'
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
 Register-ScheduledTask -TaskName 'antigravity-sdlc-level4' -Action $action -Trigger $trigger
 ```
@@ -150,7 +164,7 @@ Register-ScheduledTask -TaskName 'antigravity-sdlc-level4' -Action $action -Trig
 
 | Label | Who adds it | Effect |
 |---|---|---|
-| `project:dental-crm` | Author / Runner | Associates the card with the `dental-crm` project config |
+| `project:acme-backend` / `project:acme-ui` | Author / Runner | Associates the card with the target repository config |
 | `plan:approved` | Issue author / Dev | Unblocks an escalated plan in `Planned` to proceed to Build |
 | `release:approved` | `ReleaseAuthorizers` | Triggers staging deploy + health checks for a `release-ready` card |
 | `decision:fix` | PO | Sends a diagnosed `Operate` card back to `Idea` to be fixed |
@@ -161,6 +175,7 @@ Register-ScheduledTask -TaskName 'antigravity-sdlc-level4' -Action $action -Trig
 ## Troubleshooting
 
 - **`Missing Trello credentials`**: Restart your terminal after setting `TRELLO_API_KEY` / `TRELLO_TOKEN` so the new environment variables are loaded.
+- **`invalid model selection` from `agy`**: Remove explicit model overrides (`"model": null`, `"stageModels": {}`) or pick exact names listed by `agy models`.
 - **`ai-<stage>-failed` label on a card**: Check the JSONL session log under `<logDir>/runs/` for the error, fix the issue, remove the `ai-<stage>-failed` label from the card, and the next poll retries it.
-- **`Rails rejected ... output`**: Gemini modified a file outside the stage's allowed boundary or wrote a secret-like string; inspect the card comment and session log before retrying.
+- **`Rails rejected ... output`**: The agent modified a file outside the stage's allowed boundary or wrote a secret-like string; inspect the card comment and session log before retrying.
 - **Staging rollback triggered**: An `Incident` card is automatically created in the `Operate` list with the failing health-check URLs and rollback output.

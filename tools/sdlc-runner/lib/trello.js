@@ -33,12 +33,23 @@ class TrelloClient {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    const res = await this.fetchImpl(url.toString(), opts);
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`Trello API ${method} ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await this.fetchImpl(url.toString(), opts);
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw new Error(`Trello API ${method} ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+        }
+        return res.json();
+      } catch (err) {
+        lastErr = err;
+        const isHttpErr = err && typeof err.message === 'string' && err.message.startsWith('Trello API ');
+        if (isHttpErr || attempt === 2) throw err;
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+      }
     }
-    return res.json();
+    throw lastErr;
   }
 
   async getLists(force = false) {
@@ -59,6 +70,12 @@ class TrelloClient {
     if (!listId) return [];
     return this.request('GET', `/lists/${listId}/cards`, {
       fields: 'id,idShort,name,desc,labels,idList,dateLastActivity,shortUrl,closed',
+    });
+  }
+
+  async getCardByShortId(idShort) {
+    return this.request('GET', `/boards/${this.boardId}/cards/${idShort}`, {
+      fields: 'id,idShort,name,desc,labels,idList,shortUrl,closed',
     });
   }
 
@@ -123,6 +140,30 @@ class TrelloClient {
     return this.request('POST', `/cards/${cardId}/actions/comments`, {}, { text });
   }
 
+  /**
+   * Upload a text or binary evidence file as an attachment on a Trello card.
+   */
+  async uploadAttachment(cardId, filename, content, mimeType = 'text/plain') {
+    if (!this.apiKey || !this.token) {
+      throw new Error('Missing Trello credentials (TRELLO_API_KEY / TRELLO_TOKEN)');
+    }
+    const url = new URL(`${this.baseUrl}/cards/${cardId}/attachments`);
+    url.searchParams.set('key', this.apiKey);
+    url.searchParams.set('token', this.token);
+
+    const form = new FormData();
+    form.append('name', filename);
+    const blob = new Blob([content], { type: mimeType });
+    form.append('file', blob, filename);
+
+    const res = await this.fetchImpl(url.toString(), { method: 'POST', body: form });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Trello attachment upload '${filename}' failed (${res.status}): ${text.slice(0, 300)}`);
+    }
+    return res.json();
+  }
+
   async createCard({ listName, name, desc, labels = [] }) {
     const listId = await this.getListIdByName(listName);
     if (!listId) throw new Error(`Trello list '${listName}' not found`);
@@ -156,18 +197,24 @@ class TrelloClient {
   }
 }
 
-/** Extract `project:<name>` label from a Trello card, or null. */
+/** Extract `project:<name>` label from a Trello card, or fallback defaultProject. */
 function getCardProject(card, defaultProject = null) {
   const labels = (card.labels || []).map((l) => l.name);
   const proj = labels.find((n) => n.startsWith('project:'));
   return proj ? proj.slice('project:'.length) : defaultProject;
 }
 
+/** Return true if the Trello card explicitly carries a `project:<name>` label. */
+function hasCardProjectLabel(card) {
+  return (card.labels || []).some((l) => l.name && l.name.startsWith('project:'));
+}
+
 /** Determine whether a Defined card is ready for the Design stage. */
 function isDesignReady(comments) {
   if (!comments || comments.length === 0) return false;
-  // Trello returns comments newest-first
-  const newest = comments[0];
+  // Trello returns comments newest-first; skip AI failure comments so retries still see the human's answer.
+  const newest = comments.find((c) => !String(c.text || '').startsWith(`${AI_COMMENT_PREFIX} Design failed`));
+  if (!newest) return false;
   if (!newest.text.startsWith(AI_COMMENT_PREFIX)) return true;
   return newest.text.includes(NO_OPEN_QUESTIONS_MARKER);
 }
@@ -177,5 +224,6 @@ module.exports = {
   NO_OPEN_QUESTIONS_MARKER,
   TrelloClient,
   getCardProject,
+  hasCardProjectLabel,
   isDesignReady,
 };

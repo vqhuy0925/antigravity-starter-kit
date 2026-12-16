@@ -37,11 +37,19 @@ function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', stor
         matchesAny(norm, [
           '*.test.*',
           '*.spec.*',
+          '*Test.java',
+          '*Tests.java',
           'test/*',
           'tests/*',
+          'src/test/*',
+          '*/src/test/*',
           'e2e/*',
           'package.json',
           'package-lock.json',
+          'build.gradle',
+          '*/build.gradle',
+          'pom.xml',
+          '*/pom.xml',
           'tsconfig*.json',
           '*.config.*',
           '.gitignore',
@@ -90,23 +98,37 @@ function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, story
 
 /**
  * Commit staged changes as AI Agent with mandatory Level 4 trailers.
+ * Always excludes `.define/` temporary runner files from git history.
  */
-function commitAsAiAgent({ ghClient, worktreePath, message, model, harnessVersion, runBy }) {
-  ghClient.git(['add', '-A'], worktreePath);
-  const status = ghClient.git(['status', '--porcelain'], worktreePath);
-  if (!status) return false;
+function commitAsAiAgent({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli = 'agy' }) {
+  ghClient.git(['add', '-A', '--', '.', ':!.define'], worktreePath);
+  const staged = ghClient.git(['diff', '--cached', '--name-only'], worktreePath);
+  if (!staged) return false;
 
+  const toolLabel = cli === 'gemini' ? 'Gemini CLI' : 'Antigravity CLI (agy)';
   const fullMessage = [
     message,
     '',
-    'AI-Tool: Gemini CLI',
-    `AI-Model: ${model}`,
+    `AI-Tool: ${toolLabel}`,
+    `AI-Model: ${model || 'default'}`,
     `Harness-Version: ${harnessVersion}`,
     `Run-By: ${runBy}`,
   ].join('\n');
 
+  let authorName = 'AI Agent';
+  let authorEmail = 'ai-agent@noreply.local';
+  if (typeof ghClient.execFn === 'function') {
+    const gitBin = ghClient.gitBin || 'git';
+    const nameRes = ghClient.execFn(gitBin, ['config', 'user.name'], { cwd: worktreePath });
+    const emailRes = ghClient.execFn(gitBin, ['config', 'user.email'], { cwd: worktreePath });
+    if (nameRes.status === 0 && (nameRes.stdout || '').trim() && emailRes.status === 0 && (emailRes.stdout || '').trim()) {
+      authorName = nameRes.stdout.trim();
+      authorEmail = emailRes.stdout.trim();
+    }
+  }
+
   ghClient.git(
-    ['-c', 'user.name=AI Agent', '-c', 'user.email=ai-agent@noreply.local', 'commit', '-m', fullMessage],
+    ['-c', `user.name=${authorName}`, '-c', `user.email=${authorEmail}`, 'commit', '-m', fullMessage],
     worktreePath
   );
   return true;

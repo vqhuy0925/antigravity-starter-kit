@@ -51,7 +51,7 @@ async function runLearnStage({ card, config, trello, gh, gemini, dryRun = false 
 
     const res = await gemini.runStage({ stage: 'learn', worktreePath, cardId: card.idShort });
     if (res.exitCode !== 0 || res.timedOut) {
-      throw new Error(`Gemini learn run failed (exit ${res.exitCode})`);
+      throw new Error(`Agent (${config.cli || 'agy'}) learn run failed (exit ${res.exitCode})`);
     }
 
     const changedFiles = gh.getChangedFiles(worktreePath);
@@ -73,6 +73,7 @@ async function runLearnStage({ card, config, trello, gh, gemini, dryRun = false 
           model: getStageModel(config, 'learn'),
           harnessVersion: config.harnessVersion,
           runBy: config.runBy,
+          cli: config.cli,
         });
         if (committed) {
           gh.pushBranch(worktreePath, branchName);

@@ -28,7 +28,7 @@ Options:
   -g, --global     Install globally to ~/.gemini/config/plugins/antigravity-starter-kit
   -l, --local      Install locally to current project (.agents/plugins/antigravity-starter-kit)
   -v, --verify     Verify all security hooks and guardrails
-  level4 <cmd>     Run the Level 4 Gemini SDLC runner (watch|loop|run|doctor)
+  level4 <cmd>     Run the Level 4 Antigravity (agy) SDLC runner (watch|loop|run|doctor)
   -h, --help       Show this help message
 
 Examples:

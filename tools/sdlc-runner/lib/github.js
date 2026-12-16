@@ -72,14 +72,22 @@ class GitHubClient {
     this.git(['push', '-u', 'origin', branchName], worktreePath);
   }
 
-  /** Return changed files relative to worktree root (staged + unstaged + untracked). */
+  /** Return changed files relative to worktree root (staged + unstaged + individual untracked files). */
   getChangedFiles(worktreePath) {
-    const out = this.git(['status', '--porcelain'], worktreePath);
-    if (!out) return [];
-    return out
+    const res = this.execFn(this.gitBin, ['status', '--porcelain', '-uall'], { cwd: worktreePath });
+    if (res.status !== 0) {
+      throw new Error(`git status --porcelain -uall failed: ${res.stderr || res.stdout}`);
+    }
+    const raw = (res.stdout || '').replace(/\r?\n$/, '');
+    if (!raw) return [];
+    return raw
       .split(/\r?\n/)
       .filter(Boolean)
-      .map((line) => line.slice(3).trim().replace(/^"(.*)"$/, '$1'));
+      .map((line) => {
+        const entry = line.slice(3).trim();
+        const renamed = entry.includes(' -> ') ? entry.split(' -> ').pop() : entry;
+        return renamed.replace(/^"(.*)"$/, '$1');
+      });
   }
 
   /** Create a PR if none exists for branchName, or return existing PR URL. */
@@ -94,12 +102,23 @@ class GitHubClient {
       if (parsed.length > 0) return parsed[0];
     }
 
-    const args = ['pr', 'create', '--base', baseBranch, '--head', branchName, '--title', title, '--body', body];
+    const baseArgs = ['pr', 'create', '--base', baseBranch, '--head', branchName, '--title', title, '--body', body];
+    const args = [...baseArgs];
     for (const label of labels) {
+      // Best-effort ensure label exists in repo; ignore failure (e.g. read-only token)
+      this.execFn(this.ghBin, ['label', 'create', label, '--force'], { cwd: worktreePath });
       args.push('--label', label);
     }
-    const url = this.gh(args, worktreePath);
-    return { url, number: null, state: 'OPEN' };
+    try {
+      const url = this.gh(args, worktreePath);
+      return { url, number: null, state: 'OPEN' };
+    } catch (err) {
+      if (labels.length > 0 && /could not add label/i.test(String(err.message || err))) {
+        const url = this.gh(baseArgs, worktreePath);
+        return { url, number: null, state: 'OPEN' };
+      }
+      throw err;
+    }
   }
 
   addPrLabels(cwd, prRef, labels = []) {

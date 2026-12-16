@@ -33,10 +33,10 @@ async function probeHealthChecks(healthChecks = [], fetchImpl = fetch) {
 
 /**
  * Deploy stage (Staging):
- * - Without `release:approved`: prepares release notes & risk via Gemini, marks `release-ready`.
+ * - Without `release:approved`: prepares release notes & risk via Antigravity CLI, marks `release-ready`.
  * - With `release:approved`: executes staging deployCommand, probes healthChecks, auto-rolls back + creates Incident card on failure.
  */
-async function runDeployStage({ card, config, trello, gh, gemini, fetchImpl = fetch, dryRun = false }) {
+async function runDeployStage({ card, config, trello, gh, gemini, telegram = null, fetchImpl = fetch, dryRun = false }) {
   const labels = (card.labels || []).map((l) => l.name);
   const projectName = getCardProject(card, config.defaultProject);
   const proj = getProjectConfig(config, projectName);
@@ -64,7 +64,10 @@ async function runDeployStage({ card, config, trello, gh, gemini, fetchImpl = fe
         },
       });
 
-      await gemini.runStage({ stage: 'deploy', worktreePath, cardId: card.idShort });
+      const prepRes = await gemini.runStage({ stage: 'deploy', worktreePath, cardId: card.idShort });
+      if (prepRes && (prepRes.exitCode !== 0 || prepRes.timedOut)) {
+        throw new Error(`Agent (${config.cli || 'agy'}) deploy-prepare failed (exit ${prepRes.exitCode})`);
+      }
       const notes = readOptionalFile(path.join(worktreePath, '.define/release-notes.md')) ||
         `Staging release prepared for #${card.idShort} (${card.name}).`;
 
@@ -72,10 +75,26 @@ async function runDeployStage({ card, config, trello, gh, gemini, fetchImpl = fe
         await trello.addLabelToCard(card.id, 'release-ready', 'sky');
         await trello.addComment(
           card.id,
-          `**AI Agent — Staging Release Ready (#${card.idShort})**\n\n${notes}\n\nAdd label \`release:approved\` to deploy to staging.`
+          `**AI Agent — Staging Release Ready (#${card.idShort})**\n\n${notes}\n\nAdd label \`release:approved\` (or reply \`approve\` on Telegram) to deploy to staging.`
         );
+        if (telegram && telegram.isConfigured()) {
+          await telegram.notifyHumanGate({
+            card,
+            stage: 'deploy',
+            project: proj.name,
+            title: `Staging release approval: ${card.name}`,
+            body: notes,
+            hint: `Reply "approve" to this message (or send "/approve ${card.idShort}") to deploy to staging.`,
+          }).catch(() => {});
+        }
       }
       return { status: 'release-ready' };
+    } catch (err) {
+      if (!dryRun) {
+        await trello.addLabelToCard(card.id, 'ai-deploy-failed', 'red').catch(() => {});
+        await trello.addComment(card.id, `**AI Agent — Deploy Prepare Failed**\n\n${err.message}`).catch(() => {});
+      }
+      return { status: 'failed', error: err.message };
     } finally {
       await trello.releaseClaim(card.id, 'deploy', dryRun).catch(() => {});
       gh.removeWorktree(proj.repoPath, worktreePath);
@@ -108,9 +127,11 @@ async function runDeployStage({ card, config, trello, gh, gemini, fetchImpl = fe
           const rbRes = runShellCommand(proj.rollbackCommand, proj.repoPath);
           rollbackNote = rbRes.ok ? 'Auto-rollback succeeded.' : `Auto-rollback failed (exit ${rbRes.exitCode}).`;
         }
+        const incidentList = config.trello.lists.backlog || config.trello.lists.operate;
         await trello.addLabelToCard(card.id, 'release-failed', 'red');
-        await trello.createCard({
-          listName: config.trello.lists.operate,
+        await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
+        const incidentCard = await trello.createCard({
+          listName: incidentList,
           name: `Incident: Staging release #${card.idShort} failed health checks`,
           desc: `Project: ${proj.name}\nFailures:\n- ${healthFailures.join('\n- ')}\n\n${rollbackNote}`,
           labels: ['incident', `project:${proj.name}`],
@@ -119,6 +140,16 @@ async function runDeployStage({ card, config, trello, gh, gemini, fetchImpl = fe
           card.id,
           `**AI Agent — Staging Release Failed (#${card.idShort})**\n\nHealth check failures: ${healthFailures.join('; ')}\n${rollbackNote}`
         );
+        if (telegram && telegram.isConfigured()) {
+          await telegram.notifyHumanGate({
+            card: incidentCard || card,
+            stage: 'operate',
+            project: proj.name,
+            title: `Staging Release Rolled Back (#${card.idShort})`,
+            body: `Health check failures:\n- ${healthFailures.join('\n- ')}\n${rollbackNote}`,
+            hint: 'Reply "fix", "schedule", or "dismiss" to triage this incident.',
+          }).catch(() => {});
+        }
         return { status: 'rolled-back', failures: healthFailures };
       }
 
@@ -130,12 +161,16 @@ async function runDeployStage({ card, config, trello, gh, gemini, fetchImpl = fe
       await trello.addLabelToCard(card.id, 'released', 'green');
       await trello.moveCardToList(card.id, config.trello.lists.staging);
       await trello.addComment(card.id, `**AI Agent — Deployed to Staging (#${card.idShort})**\n\nAll health checks passed.`);
+      if (telegram && telegram.isConfigured()) {
+        await telegram.sendMessage(`🚀 [#${card.idShort}] Deployed ${proj.name} to Staging — all health checks passed.`).catch(() => {});
+      }
     }
 
     return { status: 'released' };
   } catch (err) {
     if (!dryRun) {
       await trello.addLabelToCard(card.id, 'release-failed', 'red').catch(() => {});
+      await trello.addLabelToCard(card.id, 'ai-release-failed', 'red').catch(() => {});
       await trello.addComment(card.id, `**AI Agent — Release Error**\n\n${err.message}`).catch(() => {});
     }
     return { status: 'failed', error: err.message };

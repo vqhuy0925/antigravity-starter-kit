@@ -1,14 +1,15 @@
-# Level 4 Autonomous SDLC Runner (Gemini CLI + Trello + GitHub)
+# Level 4 Autonomous SDLC Runner (Antigravity CLI `agy` + Trello + GitHub)
 
-Runs the Level 4 AI SDLC loop unattended using **Gemini CLI** (`gemini -p`), **Trello** (stage board & approvals), and **GitHub** (`gh` CLI for branches, PRs, and merges).
+Runs the Level 4 AI SDLC loop unattended using **Antigravity CLI (`agy -p`)** (with optional `"cli": "gemini"` fallback for enterprise Gemini Code Assist users), **Trello** (stage board & approvals), and **GitHub** (`gh` CLI for branches, PRs, and merges).
 
-## Quick Start (for `dental-crm`)
+## Quick Start (for `acme-app`)
 
-See **[SETUP.md](SETUP.md)** for the full step-by-step setup guide (Trello board & env vars, GitHub `gh`, Gemini CLI, dedicated clone, and Windows Task Scheduler).
+See **[SETUP.md](SETUP.md)** for the full step-by-step setup guide (Antigravity CLI `agy`, Trello board & env vars, GitHub `gh`, dedicated runner clones, and Windows Task Scheduler).
 
-1. **Set environment variables:**
-   - `TRELLO_API_KEY` and `TRELLO_TOKEN`
-   - Ensure `gh auth status` and `gemini --version` succeed.
+1. **Install & sign in to prerequisites:**
+   - Install `agy` (`irm https://antigravity.google/cli/install.ps1 | iex`) and run `agy` once to sign in.
+   - Ensure `gh auth status` succeeds.
+   - Set `TRELLO_API_KEY` and `TRELLO_TOKEN` environment variables.
 2. **Copy templates** from `tools/sdlc-runner/templates/` into your runner directory:
    - `config.example.json` -> `sdlc-level4.config.json`
    - `plan-policy.example.json` -> `plan-policy.json`

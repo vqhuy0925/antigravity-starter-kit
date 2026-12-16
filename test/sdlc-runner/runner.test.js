@@ -7,60 +7,133 @@ const os = require('os');
 const path = require('path');
 
 const { loadConfig, getStageModel, getProjectConfig } = require('../../tools/sdlc-runner/lib/config');
-const { TrelloClient, getCardProject, isDesignReady, AI_COMMENT_PREFIX, NO_OPEN_QUESTIONS_MARKER } = require('../../tools/sdlc-runner/lib/trello');
-const { parseGeminiStreamOutput, prepareStageWorkspace } = require('../../tools/sdlc-runner/lib/gemini');
-const { isPathAllowedForStage, verifyWorktreeRails } = require('../../tools/sdlc-runner/lib/rails');
+const { TrelloClient, getCardProject, hasCardProjectLabel, isDesignReady, AI_COMMENT_PREFIX, NO_OPEN_QUESTIONS_MARKER } = require('../../tools/sdlc-runner/lib/trello');
+const { GitHubClient } = require('../../tools/sdlc-runner/lib/github');
+const { GeminiRunner, buildCliArgs, quoteCmdArg, parseGeminiStreamOutput, prepareStageWorkspace } = require('../../tools/sdlc-runner/lib/gemini');
+const { TelegramClient, parseTelegramReplyText } = require('../../tools/sdlc-runner/lib/telegram');
+const { isPathAllowedForStage, verifyWorktreeRails, commitAsAiAgent } = require('../../tools/sdlc-runner/lib/rails');
 const { evaluatePlanEscalation } = require('../../tools/sdlc-runner/lib/policy');
 const { evaluateRouteDecision } = require('../../tools/sdlc-runner/lib/route');
 const { runDeployStage } = require('../../tools/sdlc-runner/stages/deploy');
+const { runOperateProbes, probeLogChecks } = require('../../tools/sdlc-runner/stages/operate');
+const { slugifyTitle, getWorkspaceDocsDir, verifyProjectRails, bridgeWorkspaceContext, isUiFile, collectEvidenceScreenshots } = require('../../tools/sdlc-runner/stages/common');
 const { pollOnce } = require('../../tools/sdlc-runner/cli');
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-runner-test-'));
 }
 
-test('loadConfig resolves project paths and stage models', () => {
+test('loadConfig defaults to agy CLI and resolves project paths, backlog list, and telegram settings', () => {
   const dir = makeTempDir();
   const cfgPath = path.join(dir, 'sdlc.json');
   fs.writeFileSync(cfgPath, JSON.stringify({
-    model: 'gemini-2.5-pro',
-    stageModels: { define: 'gemini-2.5-flash' },
-    trello: { boardId: 'b1' },
+    requireProjectLabel: true,
+    trello: {
+      boardId: 'b1',
+      lists: { backlog: 'Blacklog', idea: 'To Do', defined: 'Doing', verified: 'Ready to Test' },
+    },
+    telegram: { enabled: true, chatId: '-10012345', allowedUserIds: [999] },
     projects: {
-      'dental-crm': { repoPath: './dental-crm', baseBranch: 'develop' },
+      'acme-backend': { repoPath: './acme-backend', baseBranch: 'main' },
     },
   }));
 
   const cfg = loadConfig(cfgPath);
-  assert.strictEqual(getStageModel(cfg, 'define'), 'gemini-2.5-flash');
-  assert.strictEqual(getStageModel(cfg, 'build'), 'gemini-2.5-pro');
-  const proj = getProjectConfig(cfg, 'dental-crm');
-  assert.strictEqual(proj.repoPath, path.join(dir, 'dental-crm'));
-  assert.strictEqual(proj.baseBranch, 'develop');
+  assert.strictEqual(cfg.cli, 'agy');
+  assert.strictEqual(cfg.cliBin, 'agy');
+  assert.strictEqual(cfg.requireProjectLabel, true);
+  assert.strictEqual(cfg.trello.lists.backlog, 'Blacklog');
+  assert.strictEqual(cfg.telegram.enabled, true);
+  assert.strictEqual(cfg.telegram.chatId, '-10012345');
+  assert.deepStrictEqual(cfg.telegram.allowedUserIds, ['999']);
+  assert.strictEqual(getStageModel(cfg, 'define'), null);
+  const proj = getProjectConfig(cfg, 'acme-backend');
+  assert.strictEqual(proj.repoPath, path.join(dir, 'acme-backend'));
+  assert.strictEqual(proj.baseBranch, 'main');
 });
 
-test('TrelloClient claims cards, extracts project, and detects design readiness', async () => {
+test('loadConfig supports explicit gemini CLI fallback and explicit stage models', () => {
+  const dir = makeTempDir();
+  const cfgPath = path.join(dir, 'sdlc-gemini.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    cli: 'gemini',
+    model: 'gemini-2.5-pro',
+    stageModels: { define: 'gemini-2.5-flash' },
+    trello: { boardId: 'b1' },
+    projects: {
+      'acme-app': { repoPath: './acme-app', baseBranch: 'develop' },
+    },
+  }));
+
+  const cfg = loadConfig(cfgPath);
+  assert.strictEqual(cfg.cli, 'gemini');
+  assert.strictEqual(cfg.cliBin, 'gemini');
+  assert.strictEqual(getStageModel(cfg, 'define'), 'gemini-2.5-flash');
+  assert.strictEqual(getStageModel(cfg, 'build'), 'gemini-2.5-pro');
+});
+
+test('buildCliArgs and GeminiRunner invoke agy by default with --dangerously-skip-permissions', async () => {
+  assert.deepStrictEqual(
+    buildCliArgs({ cli: 'agy', prompt: 'hello world', model: null }),
+    ['-p', 'hello world', '--output-format', 'stream-json', '--dangerously-skip-permissions']
+  );
+  assert.deepStrictEqual(
+    buildCliArgs({ cli: 'agy', prompt: 'hello world', model: 'gemini-4' }),
+    ['-p', 'hello world', '--model', 'gemini-4', '--output-format', 'stream-json', '--dangerously-skip-permissions']
+  );
+  assert.deepStrictEqual(
+    buildCliArgs({ cli: 'gemini', prompt: 'hello world', model: 'gemini-2.5-pro' }),
+    ['-p', 'hello world', '--model', 'gemini-2.5-pro', '--output-format', 'stream-json', '--yolo']
+  );
+
+  let captured = null;
+  const dir = makeTempDir();
+  const runner = new GeminiRunner({
+    config: { cli: 'agy', cliBin: 'agy', models: {}, logDir: dir, stageTimeoutMinutes: 5, buildTimeoutMinutes: 10 },
+    spawnFn: async (opts) => {
+      captured = opts;
+      return { exitCode: 0, timedOut: false, stdout: '', stderr: '', finalText: 'ok' };
+    },
+  });
+  await runner.runStage({ stage: 'define', worktreePath: dir, cardId: 7 });
+  assert.strictEqual(captured.bin, 'agy');
+  assert.ok(captured.args.includes('--dangerously-skip-permissions'));
+  assert.ok(!captured.args.includes('--model'));
+  assert.strictEqual(quoteCmdArg('Follow .define/skill/SKILL.md'), '"Follow .define/skill/SKILL.md"');
+});
+
+test('TrelloClient claims cards, uploads attachments, extracts project, and detects design readiness', async () => {
   const calls = [];
   const mockFetch = async (url, opts) => {
-    calls.push({ url, method: opts.method });
+    calls.push({ url, method: opts.method, body: opts.body });
     if (url.includes('/labels')) {
       return { ok: true, json: async () => [{ id: 'lbl1', name: 'ai-working:define' }] };
     }
-    return { ok: true, json: async () => ({}) };
+    return { ok: true, json: async () => ({ id: 'att1' }) };
   };
 
   const client = new TrelloClient({ apiKey: 'k', token: 't', boardId: 'b1', fetchImpl: mockFetch });
-  const card = { id: 'c1', labels: [{ name: 'project:dental-crm' }] };
-  assert.strictEqual(getCardProject(card), 'dental-crm');
+  const card = { id: 'c1', labels: [{ name: 'project:acme-app' }] };
+  assert.strictEqual(getCardProject(card), 'acme-app');
+  assert.strictEqual(hasCardProjectLabel(card), true);
+  assert.strictEqual(hasCardProjectLabel({ id: 'c0', labels: [] }), false);
   assert.strictEqual(await client.claimCard(card, 'define'), true);
   assert.strictEqual(await client.claimCard({ id: 'c2', labels: [{ name: 'ai-working:define' }] }, 'define'), false);
+
+  const att = await client.uploadAttachment('c1', 'evidence.txt', 'all tests passed');
+  assert.strictEqual(att.id, 'att1');
+  assert.ok(calls.some((c) => c.url.includes('/cards/c1/attachments') && c.body instanceof FormData));
 
   assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\nQuestions...` }]), false);
   assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\n${NO_OPEN_QUESTIONS_MARKER}` }]), true);
   assert.strictEqual(isDesignReady([{ text: 'PO answer: option a' }]), true);
+  assert.strictEqual(isDesignReady([
+    { text: `${AI_COMMENT_PREFIX} Design failed**\nRails rejected...` },
+    { text: '**Human Reply (Telegram @devuser)**\n\nĐồng ý đề xuất AI' },
+  ]), true);
 });
 
-test('verifyWorktreeRails enforces stage boundaries and blocks secrets', () => {
+test('verifyWorktreeRails enforces stage boundaries (including Java tests) and blocks secrets', () => {
   const dir = makeTempDir();
   fs.mkdirSync(path.join(dir, 'docs/stories/1-login'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'docs/stories/1-login/intent.md'), '# Intent\nClean doc');
@@ -69,6 +142,7 @@ test('verifyWorktreeRails enforces stage boundaries and blocks secrets', () => {
   assert.strictEqual(isPathAllowedForStage('docs/stories/1-login/intent.md', 'define', { docsDir: 'docs/stories', storySlug: '1-login' }), true);
   assert.strictEqual(isPathAllowedForStage('src/app.ts', 'build-plan', { docsDir: 'docs/stories', storySlug: '1-login' }), false);
   assert.strictEqual(isPathAllowedForStage('test/login.test.js', 'build-plan', { docsDir: 'docs/stories', storySlug: '1-login' }), true);
+  assert.strictEqual(isPathAllowedForStage('api-service/src/test/java/com/acme/UserResourceTest.java', 'build-plan', { docsDir: 'docs/stories', storySlug: '1-login' }), true);
   assert.strictEqual(isPathAllowedForStage('GEMINI.md', 'learn'), true);
 
   const okRes = verifyWorktreeRails({
@@ -92,24 +166,50 @@ test('verifyWorktreeRails enforces stage boundaries and blocks secrets', () => {
   assert.match(badRes.violations[0], /Secret detected/);
 });
 
+test('commitAsAiAgent excludes .define/ and stamps Antigravity CLI trailer', () => {
+  const gitCalls = [];
+  const mockGh = {
+    git: (args) => {
+      gitCalls.push(args);
+      if (args[0] === 'diff') return 'docs/stories/1-login/intent.md';
+      return '';
+    },
+  };
+
+  const committed = commitAsAiAgent({
+    ghClient: mockGh,
+    worktreePath: '/tmp/wt',
+    message: 'docs: define #1',
+    model: null,
+    harnessVersion: '1.0.0',
+    runBy: 'dev',
+    cli: 'agy',
+  });
+  assert.strictEqual(committed, true);
+  assert.deepStrictEqual(gitCalls[0], ['add', '-A', '--', '.', ':!.define']);
+  const commitMsg = gitCalls[2][gitCalls[2].length - 1];
+  assert.match(commitMsg, /AI-Tool: Antigravity CLI \(agy\)/);
+  assert.match(commitMsg, /AI-Model: default/);
+});
+
 test('evaluatePlanEscalation triggers on policy globs and plan.md Escalations', () => {
   const policy = {
     default: { security: ['*auth*'] },
-    projects: { 'dental-crm': { 'personal-data': ['*patient*'] } },
+    projects: { 'acme-app': { 'personal-data': ['*customer*'] } },
   };
   const noEsc = evaluatePlanEscalation({
     files: ['src/ui/button.tsx'],
     planMarkdown: '## Escalations\nNone.',
     policy,
-    projectName: 'dental-crm',
+    projectName: 'acme-app',
   });
   assert.strictEqual(noEsc.escalates, false);
 
   const esc = evaluatePlanEscalation({
-    files: ['src/services/patientRecord.ts'],
+    files: ['src/services/customerRecord.ts'],
     planMarkdown: '## Escalations\nNone.',
     policy,
-    projectName: 'dental-crm',
+    projectName: 'acme-app',
   });
   assert.strictEqual(esc.escalates, true);
   assert.match(esc.reasons[0], /personal-data/);
@@ -127,17 +227,137 @@ test('evaluateRouteDecision enforces specialist votes and hard rails', () => {
   assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120, isDefectFix: false }).route, 'route:human');
 });
 
-test('parseGeminiStreamOutput and prepareStageWorkspace handle stream-json and .define files', () => {
+test('parseGeminiStreamOutput and prepareStageWorkspace handle agy/gemini stream-json and .define files', () => {
   const raw = [
     JSON.stringify({ type: 'init' }),
     JSON.stringify({ type: 'message', role: 'assistant', content: 'Working...' }),
-    JSON.stringify({ type: 'result', response: 'Done stage.' }),
+    JSON.stringify({ conversation_id: 'c1', status: 'OK', response: 'Done stage.' }),
   ].join('\n');
   assert.strictEqual(parseGeminiStreamOutput(raw), 'Done stage.');
 
   const dir = makeTempDir();
   prepareStageWorkspace({ worktreePath: dir, files: { 'card.json': { id: 'c1' } } });
   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, '.define/card.json'), 'utf8')).id, 'c1');
+});
+
+test('TelegramClient sends HITL prompts and routes group replies back to Trello comments/labels', async () => {
+  const dir = makeTempDir();
+  const statePath = path.join(dir, 'tg-state.json');
+  const sent = [];
+  const comments = [];
+  const labels = [];
+
+  const mockFetch = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (url.endsWith('/sendMessage')) {
+      sent.push(body);
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: 500 + sent.length } }) };
+    }
+    if (url.endsWith('/getUpdates')) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          result: [
+            // Unauthorized user -> ignored
+            { update_id: 10, message: { message_id: 600, chat: { id: -1001 }, from: { id: 9999, username: 'stranger' }, text: 'approve', reply_to_message: { message_id: 501 } } },
+            // Authorized reply to Define question -> Trello comment
+            { update_id: 11, message: { message_id: 601, chat: { id: -1001 }, from: { id: 42, username: 'devuser' }, text: 'Use option A for CSV export', reply_to_message: { message_id: 501 } } },
+            // Authorized reply to Plan escalation -> adds plan:approved
+            { update_id: 12, message: { message_id: 602, chat: { id: -1001 }, from: { id: 42, username: 'devuser' }, text: 'approve', reply_to_message: { message_id: 502 } } },
+          ],
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ ok: true, result: {} }) };
+  };
+
+  const tg = new TelegramClient({
+    enabled: true,
+    botToken: 'bot-token',
+    chatId: '-1001',
+    allowedUserIds: ['42'],
+    statePath,
+    fetchImpl: mockFetch,
+  });
+
+  await tg.notifyHumanGate({
+    card: { id: 'card1', idShort: 42, shortUrl: 'https://trello.com/c/abc' },
+    stage: 'define',
+    project: 'acme-backend',
+    title: 'Define questions',
+    body: 'Q1: CSV or XLSX?',
+  });
+  await tg.notifyHumanGate({
+    card: { id: 'card2', idShort: 198, shortUrl: 'https://trello.com/c/def' },
+    stage: 'plan',
+    project: 'acme-ui',
+    title: 'Plan approval',
+    body: 'Touches patient file',
+  });
+
+  const mockTrello = {
+    addComment: async (id, text) => comments.push({ id, text }),
+    addLabelToCard: async (id, label) => labels.push({ id, label }),
+  };
+
+  const actions = await tg.syncReplies({ trello: mockTrello, dryRun: false });
+  assert.strictEqual(actions.length, 2);
+  assert.strictEqual(comments.length, 2);
+  assert.match(comments[0].text, /Use option A for CSV export/);
+  assert.deepStrictEqual(labels, [{ id: 'card2', label: 'plan:approved' }]);
+  assert.strictEqual(tg.loadState().lastUpdateId, 12);
+
+  assert.deepStrictEqual(parseTelegramReplyText('/fix #99'), { cardShort: 99, action: 'fix', text: 'fix' });
+});
+
+test('probeLogChecks and runOperateProbes detect staging log errors, create incident in Backlog, and alert Telegram', async () => {
+  const createdCards = [];
+  const tgAlerts = [];
+  const mockTrello = {
+    getCardsInList: async () => [],
+    createCard: async (payload) => {
+      createdCards.push(payload);
+      return { id: 'inc9', idShort: 201, shortUrl: 'https://trello.com/c/inc9' };
+    },
+  };
+  const mockTelegram = {
+    isConfigured: () => true,
+    notifyHumanGate: async (payload) => tgAlerts.push(payload),
+  };
+
+  const logFails = probeLogChecks(
+    [{ name: 'backend-docker', command: 'ssh vps docker logs', errorPattern: 'ERROR|Exception' }],
+    { runCmdFn: () => ({ ok: true, exitCode: 0, stdout: 'INFO started\nERROR NullPointerException in PatientService', stderr: '' }) }
+  );
+  assert.strictEqual(logFails.length, 1);
+  assert.match(logFails[0], /NullPointerException/);
+
+  const config = {
+    trello: { lists: { backlog: 'Blacklog', operate: 'Blacklog' } },
+    projects: {
+      'acme-backend': {
+        name: 'acme-backend',
+        healthChecks: [],
+        logChecks: [{ name: 'backend-docker', command: 'ssh vps docker logs', errorPattern: 'ERROR' }],
+      },
+    },
+  };
+
+  const res = await runOperateProbes({
+    projectName: 'acme-backend',
+    config,
+    trello: mockTrello,
+    telegram: mockTelegram,
+    runCmdFn: () => ({ ok: true, exitCode: 0, stdout: '2026 ERROR DB timeout', stderr: '' }),
+    dryRun: false,
+  });
+
+  assert.strictEqual(res.ok, false);
+  assert.strictEqual(createdCards.length, 1);
+  assert.strictEqual(createdCards[0].listName, 'Blacklog');
+  assert.ok(createdCards[0].labels.includes('incident'));
+  assert.strictEqual(tgAlerts.length, 1);
 });
 
 test('runDeployStage auto-rolls back and creates Incident card when staging health check fails', async () => {
@@ -154,14 +374,14 @@ test('runDeployStage auto-rolls back and creates Incident card when staging heal
   };
 
   const config = {
-    defaultProject: 'dental-crm',
+    defaultProject: 'acme-app',
     releaseRoot: path.join(dir, 'releases'),
-    trello: { lists: { operate: 'Operate', staging: 'Staging' } },
+    trello: { lists: { backlog: 'Blacklog', operate: 'Operate', staging: 'Staging' } },
     projects: {
-      'dental-crm': {
-        name: 'dental-crm',
+      'acme-app': {
+        name: 'acme-app',
         repoPath: dir,
-        baseBranch: 'develop',
+        baseBranch: 'main',
         deployCommand: 'node -e "process.exit(0)"',
         rollbackCommand: 'node -e "process.exit(0)"',
         healthChecks: [{ url: 'http://localhost:9999/health' }],
@@ -182,21 +402,171 @@ test('runDeployStage auto-rolls back and creates Incident card when staging heal
 
   assert.strictEqual(res.status, 'rolled-back');
   assert.ok(addedLabels.includes('release-failed'));
+  assert.ok(addedLabels.includes('ai-release-failed'));
   assert.strictEqual(createdCards.length, 1);
+  assert.strictEqual(createdCards[0].listName, 'Blacklog');
   assert.match(createdCards[0].name, /Incident: Staging release #42 failed/);
 });
 
-test('pollOnce respects maxIssuesPerRun and runs Operate probes', async () => {
-  const createdCards = [];
+test('pollOnce in compact Kanban mode skips non-project cards and skips deploy when deployCommand is null', async () => {
+  const cardsByList = {
+    'To Do': [{ id: 'manual1', idShort: 10, name: 'Manual task', labels: [] }],
+    Doing: [{ id: 'manual2', idShort: 11, name: 'SSL renewal', labels: [] }],
+    'Ready to Test': [{ id: 'ready1', idShort: 12, name: 'Done PR', labels: [{ name: 'project:acme-backend' }] }],
+    Blacklog: [{ id: 'b1', idShort: 13, name: 'Backlog item', labels: [{ name: 'project:acme-backend' }] }],
+  };
   const mockTrello = {
-    getCardsInList: async () => [],
-    createCard: async (payload) => createdCards.push(payload),
+    getCardsInList: async (name) => cardsByList[name] || [],
   };
   const config = {
     maxIssuesPerRun: 2,
-    trello: { lists: { verified: 'Verified', built: 'Built', operate: 'Operate', planned: 'Planned', specified: 'Specified', defined: 'Defined', idea: 'Idea', done: 'Done' } },
-    projects: { 'dental-crm': { name: 'dental-crm', healthChecks: [] } },
+    requireProjectLabel: true,
+    learnEnabled: false,
+    defaultProject: 'acme-backend',
+    trello: {
+      lists: {
+        backlog: 'Blacklog',
+        idea: 'To Do',
+        defined: 'Doing',
+        specified: 'Doing',
+        planned: 'Doing',
+        built: 'Doing',
+        verified: 'Ready to Test',
+        staging: 'Ready to Test',
+        operate: 'Blacklog',
+        done: 'Done',
+      },
+    },
+    projects: {
+      'acme-backend': { name: 'acme-backend', healthChecks: [], logChecks: [], deployCommand: null },
+    },
   };
   const summary = await pollOnce({ config, trello: mockTrello, gh: {}, gemini: {}, dryRun: true });
   assert.deepStrictEqual(summary, []);
+});
+
+test('multi-repo project config, Vietnamese slugify, and cross-repo rails work together', () => {
+  const dir = makeTempDir();
+  const cfgPath = path.join(dir, 'multi.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    trello: { boardId: 'b1' },
+    projects: {
+      'acme-app': {
+        docsRepo: 'backend',
+        docsDir: 'docs/stories',
+        repos: {
+          backend: { repoPath: './backend', baseBranch: 'main', checkCommand: '.\\gradlew.bat test' },
+          ui: { repoPath: './ui', baseBranch: 'main', checkCommand: 'npm run test:unit' },
+        },
+      },
+    },
+  }));
+
+  const cfg = loadConfig(cfgPath);
+  const proj = getProjectConfig(cfg, 'acme-app');
+  assert.strictEqual(proj.docsRepo, 'backend');
+  assert.strictEqual(getWorkspaceDocsDir(proj), 'backend/docs/stories');
+  assert.strictEqual(proj.repos.backend.repoPath, path.join(dir, 'backend'));
+  assert.strictEqual(proj.repos.ui.repoPath, path.join(dir, 'ui'));
+  assert.strictEqual(slugifyTitle('[Phase2] Enhance - Giảm dung lượng ảnh'), 'phase2-enhance-giam');
+
+  const bDir = path.join(dir, 'wt-b');
+  const uDir = path.join(dir, 'wt-u');
+  fs.mkdirSync(path.join(bDir, 'docs/stories/198-phase2-enhance-giam'), { recursive: true });
+  fs.writeFileSync(path.join(bDir, 'docs/stories/198-phase2-enhance-giam/intent.md'), '# Intent');
+  fs.mkdirSync(path.join(uDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(uDir, 'src/upload.ts'), 'export const maxMb = 2;');
+
+  const worktrees = [
+    { key: 'backend', relDir: 'backend', wtPath: bDir, isDocsRepo: true },
+    { key: 'ui', relDir: 'ui', wtPath: uDir, isDocsRepo: false },
+  ];
+  const mockGh = {
+    getChangedFiles: (p) => (p === bDir ? ['docs/stories/198-phase2-enhance-giam/intent.md'] : ['src/upload.ts']),
+  };
+
+  // In Define stage, editing ui/src/upload.ts must be blocked
+  const defineCheck = verifyProjectRails({ gh: mockGh, proj, worktrees, stage: 'define', storySlug: '198-phase2-enhance-giam' });
+  assert.strictEqual(defineCheck.ok, false);
+  assert.match(defineCheck.violations[0], /Out-of-scope file in 'ui'/);
+
+  // In Build stage, editing both backend docs and ui code is allowed
+  const buildCheck = verifyProjectRails({ gh: mockGh, proj, worktrees, stage: 'build', storySlug: '198-phase2-enhance-giam' });
+  assert.strictEqual(buildCheck.ok, true);
+});
+
+test('bridgeWorkspaceContext merges sub-repo skills, rules, and generates root GEMINI.md with ksearch', () => {
+  const ws = makeTempDir();
+  const be = path.join(ws, 'acme-backend');
+  const kn = path.join(ws, 'acme-knowledge');
+  fs.mkdirSync(path.join(be, '.agents/skills/domain-knowledge'), { recursive: true });
+  fs.writeFileSync(path.join(be, '.agents/skills/domain-knowledge/SKILL.md'), '# Domain');
+  fs.mkdirSync(path.join(be, '.agents/rules'), { recursive: true });
+  fs.writeFileSync(path.join(be, '.agents/rules/rtk.md'), '# RTK');
+  fs.writeFileSync(path.join(be, 'GEMINI.md'), '# Backend');
+  fs.mkdirSync(path.join(kn, 'tools'), { recursive: true });
+  fs.writeFileSync(path.join(kn, 'tools/ksearch.mjs'), '// ksearch');
+  fs.writeFileSync(path.join(kn, 'AGENTS.md'), '# Knowledge');
+
+  bridgeWorkspaceContext({
+    worktreePath: ws,
+    worktrees: [
+      { key: 'acme-backend', relDir: 'acme-backend', wtPath: be, baseBranch: 'main' },
+      { key: 'acme-knowledge', relDir: 'acme-knowledge', wtPath: kn, baseBranch: 'main' },
+    ],
+  });
+
+  assert.ok(fs.existsSync(path.join(ws, '.agents/skills/domain-knowledge/SKILL.md')));
+  assert.ok(fs.existsSync(path.join(ws, '.agents/rules/acme-backend-rtk.md')));
+  const geminiMd = fs.readFileSync(path.join(ws, 'GEMINI.md'), 'utf8');
+  assert.match(geminiMd, /acme-knowledge\/tools\/ksearch\.mjs/);
+  assert.match(geminiMd, /acme-knowledge\/AGENTS\.md/);
+  assert.match(geminiMd, /acme-backend\/GEMINI\.md/);
+});
+
+test('UI E2E helpers detect UI files, collect evidence screenshots, and TelegramClient.sendPhoto uploads photos', async () => {
+  assert.strictEqual(isUiFile('src/pages/customer/CustomerPage.vue'), true);
+  assert.strictEqual(isUiFile('src/components/UploadDialog.tsx'), true);
+  assert.strictEqual(isUiFile('api-service/src/main/java/App.java'), false);
+
+  const dir = makeTempDir();
+  const evDir = path.join(dir, '.define/evidence');
+  fs.mkdirSync(evDir, { recursive: true });
+  const shotPath = path.join(evDir, 'desktop-customers.png');
+  fs.writeFileSync(shotPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(path.join(evDir, 'notes.txt'), 'ignored');
+
+  const shots = collectEvidenceScreenshots(dir);
+  assert.strictEqual(shots.length, 1);
+  assert.strictEqual(shots[0].name, 'desktop-customers.png');
+
+  let photoCall = null;
+  const tg = new TelegramClient({
+    enabled: true,
+    botToken: 'tok',
+    chatId: '-1001',
+    fetchImpl: async (url, opts) => {
+      photoCall = { url, body: opts.body };
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: 99 } }) };
+    },
+  });
+  const res = await tg.sendPhoto(shotPath, 'desktop-customers.png', 'UI Evidence');
+  assert.strictEqual(res.message_id, 99);
+  assert.ok(photoCall.url.endsWith('/sendPhoto'));
+  assert.ok(photoCall.body instanceof FormData);
+});
+
+test('GitHubClient.getChangedFiles preserves leading status space on modified files', () => {
+  const gh = new GitHubClient({
+    execFn: () => ({
+      status: 0,
+      stdout: ' M docs/stories/42-export-report/intent.md\n?? docs/stories/42-export-report/spec.md\nR  old.md -> docs/stories/42-export-report/new.md\n',
+      stderr: '',
+    }),
+  });
+  assert.deepStrictEqual(gh.getChangedFiles('/tmp/wt'), [
+    'docs/stories/42-export-report/intent.md',
+    'docs/stories/42-export-report/spec.md',
+    'docs/stories/42-export-report/new.md',
+  ]);
 });

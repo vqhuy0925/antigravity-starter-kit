@@ -6,8 +6,20 @@ const { getCardProject } = require('../lib/trello');
 const { getProjectConfig, getStageModel } = require('../lib/config');
 const { loadPlanPolicy, evaluatePlanEscalation } = require('../lib/policy');
 const { prepareStageWorkspace } = require('../lib/gemini');
-const { verifyWorktreeRails, commitAsAiAgent } = require('../lib/rails');
-const { getStoryBranch, getStoryFolderName, readOptionalFile, runShellCommand, resolveSkillDir } = require('./common');
+const {
+  getStoryBranch,
+  getStoryFolderName,
+  readOptionalFile,
+  runShellCommand,
+  resolveSkillDir,
+  getWorkspaceDocsDir,
+  getReposContext,
+  createProjectWorktrees,
+  removeProjectWorktrees,
+  verifyProjectRails,
+  commitAndPushWorktrees,
+  countCommitsAhead,
+} = require('./common');
 
 /** Extract listed files from `## Files` section of plan.md. */
 function extractPlanFiles(planMarkdown) {
@@ -22,9 +34,10 @@ function extractPlanFiles(planMarkdown) {
 }
 
 /**
- * Build stage: Specified/Planned -> Build-Plan (if no tasks.md) -> Build -> Built.
+ * Build stage: Specified/Planned -> Build-Plan (if no tasks.md) -> Build + Tests + Evidence -> Built.
+ * For multi-repo projects (e.g. acme-app), automatically runs checkCommand, commits, and pushes only repos that changed.
  */
-async function runBuildStage({ card, config, trello, gh, gemini, dryRun = false }) {
+async function runBuildStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false }) {
   const claimed = await trello.claimCard(card, 'build', dryRun);
   if (!claimed) return { status: 'skipped', reason: 'already claimed or failed' };
 
@@ -33,16 +46,18 @@ async function runBuildStage({ card, config, trello, gh, gemini, dryRun = false 
   const branchName = getStoryBranch(config, card);
   const storySlug = getStoryFolderName(card);
   const worktreePath = path.join(config.worktreeRoot, `${card.idShort}-build`);
-  const storyDocsRel = `${proj.docsDir}/${storySlug}`;
+  const workspaceDocsDir = getWorkspaceDocsDir(proj);
+  const reposContext = getReposContext(proj);
+  const storyDocsRel = `${workspaceDocsDir}/${storySlug}`;
   const tasksPath = path.join(worktreePath, storyDocsRel, 'tasks.md');
   const planPath = path.join(worktreePath, storyDocsRel, 'plan.md');
 
   try {
-    gh.createWorktree({
-      repoPath: proj.repoPath,
+    const worktrees = createProjectWorktrees({
+      gh,
+      proj,
       worktreePath,
       branchName,
-      baseBranch: proj.baseBranch,
       fromOrigin: false,
     });
 
@@ -56,37 +71,37 @@ async function runBuildStage({ card, config, trello, gh, gemini, dryRun = false 
         skillDir: resolveSkillDir(config, 'sdlc-build-plan'),
         files: {
           'card.json': card,
-          'context.json': { project: proj.name, docsDir: proj.docsDir, storySlug, branchName },
+          'context.json': {
+            project: proj.name,
+            docsDir: workspaceDocsDir,
+            storySlug,
+            branchName,
+            ...(reposContext ? { repos: reposContext } : {}),
+          },
         },
       });
 
       const planRes = await gemini.runStage({ stage: 'build-plan', worktreePath, cardId: card.idShort });
       if (planRes.exitCode !== 0 || planRes.timedOut) {
-        throw new Error(`Gemini build-plan failed (exit ${planRes.exitCode})`);
+        throw new Error(`Agent (${config.cli || 'agy'}) build-plan failed (exit ${planRes.exitCode})`);
       }
 
-      const planChanged = gh.getChangedFiles(worktreePath);
-      const planRail = verifyWorktreeRails({
-        worktreePath,
-        changedFiles: planChanged,
-        stage: 'build-plan',
-        docsDir: proj.docsDir,
-        storySlug,
-      });
+      const planRail = verifyProjectRails({ gh, proj, worktrees, stage: 'build-plan', storySlug });
       if (!planRail.ok) {
         throw new Error(`Rails rejected build-plan output: ${planRail.violations.join('; ')}`);
       }
 
       if (!dryRun) {
-        commitAsAiAgent({
-          ghClient: gh,
-          worktreePath,
+        commitAndPushWorktrees({
+          gh,
+          worktrees,
+          branchName,
           message: `docs(${proj.name}): plan and failing tests for #${card.idShort}`,
           model: getStageModel(config, 'build-plan'),
           harnessVersion: config.harnessVersion,
           runBy: config.runBy,
+          cli: config.cli,
         });
-        gh.pushBranch(worktreePath, branchName);
       }
 
       const planMd = readOptionalFile(planPath) || '';
@@ -99,12 +114,25 @@ async function runBuildStage({ card, config, trello, gh, gemini, dryRun = false 
 
       if (escalation.escalates && !hasPlanApproved) {
         if (!dryRun) {
+          const reasonList = escalation.reasons.map((r) => `- ${r}`).join('\n');
           await trello.addLabelToCard(card.id, 'ai-planned', 'orange');
-          await trello.moveCardToList(card.id, config.trello.lists.planned);
+          if (config.trello.lists.planned !== config.trello.lists.specified) {
+            await trello.moveCardToList(card.id, config.trello.lists.planned);
+          }
           await trello.addComment(
             card.id,
-            `**AI Agent — Plan Escalated (#${card.idShort})**\n\nReasons:\n${escalation.reasons.map((r) => `- ${r}`).join('\n')}\n\nAdd label \`plan:approved\` to proceed with Build.`
+            `**AI Agent — Plan Escalated (#${card.idShort})**\n\nReasons:\n${reasonList}\n\nAdd label \`plan:approved\` (or reply \`approve\` on Telegram) to proceed with Build.`
           );
+          if (telegram && telegram.isConfigured()) {
+            await telegram.notifyHumanGate({
+              card,
+              stage: 'plan',
+              project: proj.name,
+              title: `Plan needs approval: ${card.name}`,
+              body: `Branch: ${branchName}\nEscalation reasons:\n${reasonList}`,
+              hint: `Reply "approve" to this message (or send "/approve ${card.idShort}") to start Build.`,
+            }).catch(() => {});
+          }
         }
         return { status: 'planned', escalated: true, reasons: escalation.reasons };
       }
@@ -116,48 +144,120 @@ async function runBuildStage({ card, config, trello, gh, gemini, dryRun = false 
       skillDir: resolveSkillDir(config, 'sdlc-build'),
       files: {
         'card.json': card,
-        'context.json': { project: proj.name, docsDir: proj.docsDir, storySlug, branchName },
+        'context.json': {
+          project: proj.name,
+          docsDir: workspaceDocsDir,
+          storySlug,
+          branchName,
+          ...(reposContext ? { repos: reposContext } : {}),
+        },
       },
     });
 
     const buildRes = await gemini.runStage({ stage: 'build', worktreePath, cardId: card.idShort });
     if (buildRes.exitCode !== 0 || buildRes.timedOut) {
-      throw new Error(`Gemini build failed (exit ${buildRes.exitCode})`);
+      throw new Error(`Agent (${config.cli || 'agy'}) build failed (exit ${buildRes.exitCode})`);
     }
 
-    const buildChanged = gh.getChangedFiles(worktreePath);
-    const buildRail = verifyWorktreeRails({
-      worktreePath,
-      changedFiles: buildChanged,
-      stage: 'build',
-      docsDir: proj.docsDir,
-      storySlug,
-    });
+    const buildRail = verifyProjectRails({ gh, proj, worktrees, stage: 'build', storySlug });
     if (!buildRail.ok) {
       throw new Error(`Rails rejected build output: ${buildRail.violations.join('; ')}`);
     }
 
-    // Watcher runs the check command itself
-    const check = runShellCommand(proj.checkCommand, worktreePath);
-    if (!check.ok) {
-      throw new Error(`Check command '${proj.checkCommand}' failed (exit ${check.exitCode}):\n${check.stderr.slice(-800) || check.stdout.slice(-800)}`);
+    // Watcher runs checkCommand on every repo that has code changes (with 1 automatic self-fix retry on failure)
+    const runChangedChecks = (changedByRepo) => {
+      const reports = [];
+      for (const wt of worktrees) {
+        const changed = (changedByRepo[wt.key] || []).filter((f) => !f.startsWith('.define/'));
+        const nonDocChanges = changed.filter((f) => !f.startsWith(`${proj.docsDir}/`));
+        const commitsAhead = countCommitsAhead(gh, wt.wtPath, wt.baseBranch);
+        if (worktrees.length > 1 && nonDocChanges.length === 0 && commitsAhead === 0) {
+          continue;
+        }
+        if (worktrees.length > 1 && nonDocChanges.length === 0 && wt.isDocsRepo) {
+          continue;
+        }
+        const check = runShellCommand(wt.checkCommand, wt.wtPath);
+        if (!check.ok) {
+          const detail = (check.stderr || check.stdout || '').slice(-1200);
+          return { ok: false, failedRepo: wt.key, command: wt.checkCommand, exitCode: check.exitCode, detail, reports };
+        }
+        reports.push({ repo: wt.key, command: wt.checkCommand, exitCode: check.exitCode, stdout: check.stdout, stderr: check.stderr });
+      }
+      return { ok: true, reports };
+    };
+
+    let checkOutcome = runChangedChecks(buildRail.changedByRepo);
+    if (!checkOutcome.ok) {
+      // One automatic self-fix round in the same worktree so implementation work isn't discarded
+      const fixPrompt = [
+        `The automated check command '${checkOutcome.command}' failed in '${checkOutcome.failedRepo}' (exit ${checkOutcome.exitCode}).`,
+        'Fix the failure (e.g. failing tests, lint errors, or missing test coverage) without weakening existing tests, then verify the check command passes.',
+        '',
+        'Failure output:',
+        checkOutcome.detail,
+      ].join('\n');
+
+      const retryRes = await gemini.runStage({
+        stage: 'build',
+        worktreePath,
+        cardId: `${card.idShort}-fix`,
+        promptOverride: fixPrompt,
+      });
+      if (retryRes.exitCode !== 0 || retryRes.timedOut) {
+        throw new Error(`[${checkOutcome.failedRepo}] Check command '${checkOutcome.command}' failed and self-fix run exited ${retryRes.exitCode}:\n${checkOutcome.detail.slice(-800)}`);
+      }
+      const retryRail = verifyProjectRails({ gh, proj, worktrees, stage: 'build', storySlug });
+      if (!retryRail.ok) {
+        throw new Error(`Rails rejected build self-fix output: ${retryRail.violations.join('; ')}`);
+      }
+      checkOutcome = runChangedChecks(retryRail.changedByRepo);
+      if (!checkOutcome.ok) {
+        throw new Error(`[${checkOutcome.failedRepo}] Check command '${checkOutcome.command}' failed after self-fix retry (exit ${checkOutcome.exitCode}):\n${checkOutcome.detail.slice(-800)}`);
+      }
     }
+    const checkReports = checkOutcome.reports;
 
     if (!dryRun) {
-      commitAsAiAgent({
-        ghClient: gh,
-        worktreePath,
+      const pushedRepos = commitAndPushWorktrees({
+        gh,
+        worktrees,
+        branchName,
         message: `feat(${proj.name}): implement #${card.idShort} ${storySlug}`,
         model: getStageModel(config, 'build'),
         harnessVersion: config.harnessVersion,
         runBy: config.runBy,
+        cli: config.cli,
       });
-      gh.pushBranch(worktreePath, branchName);
+
+      const evidenceReport = [
+        `Build & Test Evidence — #${card.idShort} (${card.name})`,
+        `Project: ${proj.name}`,
+        `Branch: ${branchName}`,
+        `Repos updated: ${pushedRepos.join(', ') || 'none'}`,
+        `Timestamp: ${new Date().toISOString()}`,
+        '',
+        ...checkReports.flatMap((r) => [
+          `=== [${r.repo}] ${r.command} (exit ${r.exitCode}) ===`,
+          r.stdout.slice(-4000),
+          r.stderr ? `--- STDERR ---\n${r.stderr.slice(-1500)}` : '',
+          '',
+        ]),
+      ].join('\n');
+      if (typeof trello.uploadAttachment === 'function') {
+        await trello.uploadAttachment(card.id, `evidence-tests-${card.idShort}.txt`, evidenceReport, 'text/plain').catch(() => {});
+      }
+
+      const checkedSummary = checkReports.length
+        ? checkReports.map((r) => `\`[${r.repo}] ${r.command}\``).join(', ')
+        : 'no code changes required tests';
       await trello.addLabelToCard(card.id, 'ai-built', 'green');
-      await trello.moveCardToList(card.id, config.trello.lists.built);
+      if (config.trello.lists.built !== config.trello.lists.planned) {
+        await trello.moveCardToList(card.id, config.trello.lists.built);
+      }
       await trello.addComment(
         card.id,
-        `**AI Agent — Build Done (#${card.idShort})**\n\nBranch: \`${branchName}\`\nCheck: \`${proj.checkCommand}\` passed.`
+        `**AI Agent — Build Done (#${card.idShort})**\n\nBranch: \`${branchName}\`\nRepos updated: ${pushedRepos.map((r) => `\`${r}\``).join(', ') || 'none'}\nChecks passed: ${checkedSummary}\nTest evidence uploaded as \`evidence-tests-${card.idShort}.txt\`.`
       );
     }
 
@@ -170,7 +270,7 @@ async function runBuildStage({ card, config, trello, gh, gemini, dryRun = false 
     return { status: 'failed', error: err.message };
   } finally {
     await trello.releaseClaim(card.id, 'build', dryRun).catch(() => {});
-    gh.removeWorktree(proj.repoPath, worktreePath);
+    removeProjectWorktrees({ gh, proj, worktreePath });
   }
 }
 

@@ -4,35 +4,114 @@ const path = require('path');
 const { getCardProject } = require('../lib/trello');
 const { getProjectConfig } = require('../lib/config');
 const { prepareStageWorkspace } = require('../lib/gemini');
-const { verifyWorktreeRails } = require('../lib/rails');
 const { probeHealthChecks } = require('./deploy');
-const { readOptionalFile, resolveSkillDir } = require('./common');
+const {
+  readOptionalFile,
+  runShellCommand,
+  resolveSkillDir,
+  getReposContext,
+  createProjectWorktrees,
+  removeProjectWorktrees,
+  verifyProjectRails,
+} = require('./common');
 
 /**
- * Run periodic Operate health checks for a project and open an `incident` card on failure.
+ * Inspect staging logs via shell commands (e.g. `ssh vps "docker logs --since 15m app_backend"`).
+ * Flags any check whose command exits non-zero or whose output matches `errorPattern`.
  */
-async function runOperateProbes({ projectName, config, trello, fetchImpl = fetch, dryRun = false }) {
-  const proj = getProjectConfig(config, projectName);
-  if (!proj.healthChecks.length) return { ok: true, failures: [] };
+function probeLogChecks(logChecks = [], { cwd = process.cwd(), runCmdFn = runShellCommand } = {}) {
+  const failures = [];
+  for (const check of logChecks) {
+    if (!check || !check.command) continue;
+    const name = check.name || 'staging-log';
+    const pattern = check.errorPattern || 'ERROR|FATAL|Exception';
+    const maxLines = Number(check.maxLines || 15);
+    const res = runCmdFn(check.command, cwd, Number(check.timeoutMs || 60 * 1000));
+    if (!res.ok) {
+      failures.push(`[${name}] log command failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim().slice(-300)}`);
+      continue;
+    }
+    const regex = new RegExp(pattern, 'i');
+    const combined = `${res.stdout || ''}\n${res.stderr || ''}`.split(/\r?\n/);
+    const matches = combined.filter((line) => line.trim() && regex.test(line));
+    if (matches.length > 0) {
+      const sample = matches.slice(-maxLines).join('\n');
+      failures.push(`[${name}] matched /${pattern}/ (${matches.length} lines):\n${sample}`);
+    }
+  }
+  return failures;
+}
 
-  const failures = await probeHealthChecks(proj.healthChecks, fetchImpl);
+/**
+ * Run periodic Operate health checks & staging log probes for a project.
+ * Opens an `incident` card in `lists.backlog` (or `lists.operate`) on failure and alerts Telegram.
+ */
+async function runOperateProbes({
+  projectName,
+  config,
+  trello,
+  telegram = null,
+  fetchImpl = fetch,
+  runCmdFn = runShellCommand,
+  dryRun = false,
+}) {
+  const proj = getProjectConfig(config, projectName);
+  const hasHealth = Array.isArray(proj.healthChecks) && proj.healthChecks.length > 0;
+  const hasLogs = Array.isArray(proj.logChecks) && proj.logChecks.length > 0;
+  if (!hasHealth && !hasLogs) return { ok: true, failures: [] };
+
+  const healthFailures = hasHealth ? await probeHealthChecks(proj.healthChecks, fetchImpl) : [];
+  const logFailures = hasLogs ? probeLogChecks(proj.logChecks, { cwd: proj.repoPath || process.cwd(), runCmdFn }) : [];
+  const failures = [...healthFailures, ...logFailures];
+
   if (failures.length > 0 && !dryRun) {
-    await trello.createCard({
-      listName: config.trello.lists.operate,
-      name: `Incident: ${proj.name} staging health check failed`,
-      desc: `Automated Operate probe detected failures:\n- ${failures.join('\n- ')}`,
-      labels: ['incident', `project:${proj.name}`],
+    const incidentList = config.trello.lists.backlog || config.trello.lists.operate;
+    const existingCards = typeof trello.getCardsInList === 'function'
+      ? await trello.getCardsInList(incidentList)
+      : [];
+    const projectLabel = `project:${proj.name}`;
+    const alreadyOpen = (existingCards || []).some((c) => {
+      const names = (c.labels || []).map((l) => l.name);
+      return names.includes('incident') && names.includes(projectLabel);
     });
+    if (!alreadyOpen) {
+      const cardName = logFailures.length > 0 && healthFailures.length === 0
+        ? `Incident: ${proj.name} staging log errors detected`
+        : `Incident: ${proj.name} staging health/log check failed`;
+      const desc = `Automated Operate staging monitor detected failures:\n\n${failures.map((f) => `- ${f}`).join('\n')}`;
+      const created = await trello.createCard({
+        listName: incidentList,
+        name: cardName,
+        desc,
+        labels: ['incident', projectLabel],
+      });
+
+      if (telegram && telegram.isConfigured()) {
+        await telegram.notifyHumanGate({
+          card: created || { id: 'incident', idShort: '?', shortUrl: '' },
+          stage: 'operate',
+          project: proj.name,
+          title: cardName,
+          body: failures.join('\n\n'),
+          hint: 'Card added to Backlog. Reply "fix" to move to To Do for AI fix, or "schedule" / "dismiss".',
+        }).catch(() => {});
+      }
+    }
+    return { ok: false, failures, deduplicated: alreadyOpen };
   }
   return { ok: failures.length === 0, failures };
 }
 
 /**
  * Operate stage: diagnoses `defect` or `incident` cards on baseBranch without modifying code.
- * Respects human decisions: `decision:fix` (moves to Idea for Define->Design->Build), `decision:schedule`, `decision:dismiss`.
+ * Respects human decisions: `decision:fix` (moves to To Do/Idea for Define->Doing->Ready to Test), `decision:schedule`, `decision:dismiss`.
  */
-async function runOperateStage({ card, config, trello, gh, gemini, dryRun = false }) {
+async function runOperateStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false }) {
   const labels = (card.labels || []).map((l) => l.name);
+  if (!labels.includes('incident') && !labels.includes('defect')) {
+    return { status: 'skipped', reason: 'not an incident or defect card' };
+  }
+
   const projectName = getCardProject(card, config.defaultProject);
   const proj = getProjectConfig(config, projectName);
 
@@ -61,12 +140,14 @@ async function runOperateStage({ card, config, trello, gh, gemini, dryRun = fals
   if (!claimed) return { status: 'skipped', reason: 'already claimed or failed' };
 
   const worktreePath = path.join(config.worktreeRoot, `${card.idShort}-operate`);
+  const reposContext = getReposContext(proj);
   try {
-    gh.createWorktree({
-      repoPath: proj.repoPath,
+    const worktrees = createProjectWorktrees({
+      gh,
+      proj,
       worktreePath,
       branchName: `operate-${card.idShort}`,
-      baseBranch: proj.baseBranch,
+      fromOrigin: true,
     });
 
     const comments = await trello.getCardComments(card.id);
@@ -76,17 +157,20 @@ async function runOperateStage({ card, config, trello, gh, gemini, dryRun = fals
       files: {
         'card.json': card,
         'notes.json': comments,
-        'context.json': { project: proj.name, baseBranch: proj.baseBranch },
+        'context.json': {
+          project: proj.name,
+          baseBranch: proj.baseBranch,
+          ...(reposContext ? { repos: reposContext } : {}),
+        },
       },
     });
 
     const res = await gemini.runStage({ stage: 'operate', worktreePath, cardId: card.idShort });
     if (res.exitCode !== 0 || res.timedOut) {
-      throw new Error(`Gemini operate diagnosis failed (exit ${res.exitCode})`);
+      throw new Error(`Agent (${config.cli || 'agy'}) operate diagnosis failed (exit ${res.exitCode})`);
     }
 
-    const changedFiles = gh.getChangedFiles(worktreePath);
-    const rail = verifyWorktreeRails({ worktreePath, changedFiles, stage: 'operate' });
+    const rail = verifyProjectRails({ gh, proj, worktrees, stage: 'operate', storySlug: '' });
     if (!rail.ok) {
       throw new Error(`Operate must not modify repo files: ${rail.violations.join('; ')}`);
     }
@@ -97,6 +181,16 @@ async function runOperateStage({ card, config, trello, gh, gemini, dryRun = fals
     if (!dryRun) {
       await trello.addComment(card.id, diagnosis);
       await trello.addLabelToCard(card.id, 'ai-diagnosed', 'yellow');
+      if (telegram && telegram.isConfigured()) {
+        await telegram.notifyHumanGate({
+          card,
+          stage: 'operate',
+          project: proj.name,
+          title: `Incident diagnosed: ${card.name}`,
+          body: diagnosis,
+          hint: `Reply "fix" (moves to ${config.trello.lists.idea}), "schedule", or "dismiss".`,
+        }).catch(() => {});
+      }
     }
     return { status: 'diagnosed' };
   } catch (err) {
@@ -107,8 +201,8 @@ async function runOperateStage({ card, config, trello, gh, gemini, dryRun = fals
     return { status: 'failed', error: err.message };
   } finally {
     await trello.releaseClaim(card.id, 'operate', dryRun).catch(() => {});
-    gh.removeWorktree(proj.repoPath, worktreePath);
+    removeProjectWorktrees({ gh, proj, worktreePath });
   }
 }
 
-module.exports = { runOperateStage, runOperateProbes };
+module.exports = { runOperateStage, runOperateProbes, probeLogChecks };

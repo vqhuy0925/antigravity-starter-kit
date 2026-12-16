@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { getStageModel } = require('./config');
 
 const STAGE_PROMPTS = {
@@ -41,7 +41,24 @@ function prepareStageWorkspace({ worktreePath, skillDir, files = {} }) {
 }
 
 /**
- * Extract the final assistant text from a Gemini CLI stream-json JSONL output.
+ * Build CLI arguments for Antigravity CLI (`agy`) or legacy Gemini CLI (`gemini`).
+ */
+function buildCliArgs({ cli = 'agy', prompt, model = null }) {
+  const args = ['-p', prompt];
+  if (model) {
+    args.push('--model', model);
+  }
+  args.push('--output-format', 'stream-json');
+  if (cli === 'gemini') {
+    args.push('--yolo');
+  } else {
+    args.push('--dangerously-skip-permissions');
+  }
+  return args;
+}
+
+/**
+ * Extract the final assistant text from an `agy` or `gemini` stream-json JSONL output.
  */
 function parseGeminiStreamOutput(rawOutput) {
   const lines = String(rawOutput || '').split(/\r?\n/).filter((l) => l.trim());
@@ -51,9 +68,11 @@ function parseGeminiStreamOutput(rawOutput) {
       const evt = JSON.parse(line);
       if (evt.type === 'message' && evt.role === 'assistant' && evt.content) {
         lastText = typeof evt.content === 'string' ? evt.content : JSON.stringify(evt.content);
-      } else if (evt.type === 'result' && evt.response) {
-        lastText = String(evt.response);
-      } else if (typeof evt.text === 'string') {
+      } else if (evt.event === 'result' && evt.result && typeof evt.result.response === 'string' && evt.result.response) {
+        lastText = evt.result.response;
+      } else if (typeof evt.response === 'string' && evt.response) {
+        lastText = evt.response;
+      } else if (typeof evt.text === 'string' && evt.text) {
         lastText = evt.text;
       }
     } catch {
@@ -63,18 +82,55 @@ function parseGeminiStreamOutput(rawOutput) {
   return lastText.trim();
 }
 
+/** Quote a single argument for Windows `cmd.exe` when spawning `.cmd`/`.bat` shims. */
+function quoteCmdArg(arg) {
+  const str = String(arg);
+  if (!/[\s"&|<>^()]/.test(str)) return str;
+  return `"${str.replace(/"/g, '\\"')}"`;
+}
+
 /**
- * Run Gemini CLI in headless `-p` mode inside a worktree.
+ * On Windows, resolve `.exe` directly so `spawn(..., { shell: false })` preserves argv safely.
+ * Fall back to `shell: true` with quoted args only for `.cmd`/`.bat` shims.
+ */
+function resolveSpawnTarget(bin, args) {
+  if (process.platform !== 'win32') {
+    return { command: bin, args, useShell: false };
+  }
+  let resolved = bin;
+  if (!/[\\/]/.test(bin) && !/\.(exe|cmd|bat)$/i.test(bin)) {
+    const where = spawnSync('where.exe', [bin], { encoding: 'utf8' });
+    if (where.status === 0 && where.stdout.trim()) {
+      const candidates = where.stdout.trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      resolved = candidates.find((c) => /\.exe$/i.test(c))
+        || candidates.find((c) => /\.(cmd|bat)$/i.test(c))
+        || bin;
+    }
+  }
+  const useShell = !/\.exe$/i.test(resolved);
+  if (!useShell) {
+    return { command: resolved, args, useShell: false };
+  }
+  return {
+    command: quoteCmdArg(resolved),
+    args: args.map(quoteCmdArg),
+    useShell: true,
+  };
+}
+
+/**
+ * Run Antigravity CLI (`agy`) or Gemini CLI (`gemini`) in headless `-p` mode inside a worktree.
  */
 function defaultSpawnGemini({ bin, args, cwd, timeoutMs, logPath }) {
   return new Promise((resolve) => {
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     const logStream = fs.createWriteStream(logPath, { flags: 'w' });
-    const child = spawn(bin, args, {
+    const target = resolveSpawnTarget(bin, args);
+    const child = spawn(target.command, target.args, {
       cwd,
       env: { ...process.env },
       stdio: ['ignore', 'pipe', 'pipe'],
-      shell: process.platform === 'win32',
+      shell: target.useShell,
     });
 
     let stdout = '';
@@ -95,6 +151,21 @@ function defaultSpawnGemini({ bin, args, cwd, timeoutMs, logPath }) {
       const str = chunk.toString('utf8');
       stderr += str;
       logStream.write(str);
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      stderr += err.message;
+      logStream.write(`${err.message}\n`);
+      logStream.end();
+      resolve({
+        exitCode: 1,
+        timedOut,
+        stdout,
+        stderr,
+        logPath,
+        finalText: '',
+      });
     });
 
     child.on('close', (code) => {
@@ -119,21 +190,24 @@ class GeminiRunner {
   }
 
   async runStage({ stage, worktreePath, cardId = 'manual', promptOverride = null, timeoutMinutes = null }) {
+    const cli = this.config.cli || 'agy';
+    const bin = this.config.cliBin || (cli === 'gemini' ? (this.config.geminiBin || 'gemini') : (this.config.agyBin || 'agy'));
     const model = getStageModel(this.config, stage);
     const prompt = promptOverride || STAGE_PROMPTS[stage] || STAGE_PROMPTS.define;
-    const args = ['-p', prompt, '--model', model, '--output-format', 'stream-json', '--yolo'];
+    const args = buildCliArgs({ cli, prompt, model });
     const minutes = timeoutMinutes || (stage === 'build' ? this.config.buildTimeoutMinutes : this.config.stageTimeoutMinutes);
     const timeoutMs = minutes * 60 * 1000;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const logPath = path.join(this.config.logDir, 'runs', `${cardId}-${stage}-${stamp}.jsonl`);
 
     return this.spawnFn({
-      bin: this.config.geminiBin,
+      bin,
       args,
       cwd: worktreePath,
       timeoutMs,
       logPath,
       model,
+      cli,
     });
   }
 }
@@ -141,6 +215,10 @@ class GeminiRunner {
 module.exports = {
   STAGE_PROMPTS,
   GeminiRunner,
+  AgentRunner: GeminiRunner,
+  buildCliArgs,
+  quoteCmdArg,
+  resolveSpawnTarget,
   prepareStageWorkspace,
   parseGeminiStreamOutput,
   defaultSpawnGemini,
