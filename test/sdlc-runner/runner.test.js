@@ -11,7 +11,7 @@ const { TrelloClient, getCardProject, hasCardProjectLabel, isDesignReady, AI_COM
 const { GitHubClient } = require('../../tools/sdlc-runner/lib/github');
 const { GeminiRunner, buildCliArgs, quoteCmdArg, parseGeminiStreamOutput, prepareStageWorkspace } = require('../../tools/sdlc-runner/lib/gemini');
 const { TelegramClient, parseTelegramReplyText } = require('../../tools/sdlc-runner/lib/telegram');
-const { isPathAllowedForStage, verifyWorktreeRails, commitAsAiAgent } = require('../../tools/sdlc-runner/lib/rails');
+const { isPathAllowedForStage, verifyWorktreeRails } = require('../../tools/sdlc-runner/lib/rails');
 const { evaluatePlanEscalation } = require('../../tools/sdlc-runner/lib/policy');
 const { evaluateRouteDecision } = require('../../tools/sdlc-runner/lib/route');
 const { runDeployStage } = require('../../tools/sdlc-runner/stages/deploy');
@@ -163,32 +163,6 @@ test('verifyWorktreeRails enforces stage boundaries (including Java tests) and b
   });
   assert.strictEqual(badRes.ok, false);
   assert.match(badRes.violations[0], /Secret detected/);
-});
-
-test('commitAsAiAgent excludes .define/ and stamps Antigravity CLI trailer', () => {
-  const gitCalls = [];
-  const mockGh = {
-    git: (args) => {
-      gitCalls.push(args);
-      if (args[0] === 'diff') return 'docs/stories/1-login/intent.md';
-      return '';
-    },
-  };
-
-  const committed = commitAsAiAgent({
-    ghClient: mockGh,
-    worktreePath: '/tmp/wt',
-    message: 'docs: define #1',
-    model: null,
-    harnessVersion: '1.0.0',
-    runBy: 'dev',
-    cli: 'agy',
-  });
-  assert.strictEqual(committed, true);
-  assert.deepStrictEqual(gitCalls[0], ['add', '-A', '--', '.', ':!.define']);
-  const commitMsg = gitCalls[2][gitCalls[2].length - 1];
-  assert.match(commitMsg, /AI-Tool: Antigravity CLI \(agy\)/);
-  assert.match(commitMsg, /AI-Model: default/);
 });
 
 test('evaluatePlanEscalation triggers on policy globs and plan.md Escalations', () => {

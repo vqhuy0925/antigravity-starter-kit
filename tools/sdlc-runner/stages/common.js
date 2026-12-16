@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { runCommand } = require('../lib/proc');
-const { verifyWorktreeRails, commitAsAiAgent } = require('../lib/rails');
+const { verifyWorktreeRails } = require('../lib/rails');
 
 /** Create a URL-safe 1-3 word slug from a card title. */
 function slugifyTitle(title) {
@@ -284,27 +284,6 @@ function verifyProjectRails({ gh, proj, worktrees, stage, storySlug, changedByRe
   return { ok: violations.length === 0, violations, changedByRepo };
 }
 
-/** Commit and push only the repo worktrees that actually have staged changes. */
-function commitAndPushWorktrees({ gh, worktrees, branchName, message, model, harnessVersion, runBy, cli }) {
-  const pushed = [];
-  for (const wt of worktrees) {
-    const committed = commitAsAiAgent({
-      ghClient: gh,
-      worktreePath: wt.wtPath,
-      message,
-      model,
-      harnessVersion,
-      runBy,
-      cli,
-    });
-    if (committed) {
-      gh.pushBranch(wt.wtPath, branchName);
-      pushed.push(wt.key);
-    }
-  }
-  return pushed;
-}
-
 /** Count commits ahead of origin/<baseBranch> for a repo worktree. */
 function countCommitsAhead(gh, wtPath, baseBranch) {
   try {
@@ -367,6 +346,5 @@ module.exports = {
   createProjectWorktrees,
   removeProjectWorktrees,
   verifyProjectRails,
-  commitAndPushWorktrees,
   countCommitsAhead,
 };

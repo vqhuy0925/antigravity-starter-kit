@@ -164,3 +164,18 @@ test('the example config loads', () => {
   const cfg = loadConfig(path.join(__dirname, '../../tools/sdlc-runner/templates/config.example.json'));
   assert.strictEqual(cfg.projects['acme-app'].deployCommand, null);
 });
+
+test('the example config loads and uses the new keys', () => {
+  const dir = makeTempDir();
+  const copy = path.join(dir, 'sdlc-level4.config.json');
+  fs.copyFileSync(path.join(__dirname, '../../tools/sdlc-runner/templates/config.example.json'), copy);
+  const cfg = loadConfig(copy);
+  assert.match(cfg.requires.node, /^>=/);
+  assert.strictEqual(cfg.projects['acme-app'].deployRepo, null);
+  const ui = cfg.projects['acme-app'].repos['acme-ui'];
+  assert.ok(ui.setupCommand);
+  assert.ok(!ui.checkCommand.includes('node_modules'));
+  const backend = cfg.projects['acme-app'].repos['acme-backend'];
+  assert.ok(backend.protectedPaths.length > 0);
+  assert.ok(backend.generatedPaths.length > 0);
+});

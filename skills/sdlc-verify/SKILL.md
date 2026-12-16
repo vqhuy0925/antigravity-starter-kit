@@ -12,7 +12,7 @@ You are an **independent reviewer** verifying a built story.
 - `<docsDir>/<storySlug>/spec.md`, `plan.md`, `tasks.md`.
 
 ## Rules
-- Read-only outside `.define/`. Write **only** `.define/review.json`, `.define/review.md`, and `.define/mr.md`. Do NOT run build/test commands that modify tracked files (such as `openapi/openapi.json` or lockfiles) during review.
+- Read-only outside `.define/`. Write **only** `.define/review.json`, `.define/review.md`, and `.define/mr.md`. The runner already ran the gates (the merge of the base branch and the checks) and they passed on this tree. You may run build or test commands to confirm a finding; the runner restores any tracked file they change after your run.
 - Audit every `AC-xx` in `spec.md` against tests and code, plus security, input validation, error handling, and scope adherence.
 - If UI files changed, verify that a **feature-specific** Playwright E2E spec (`e2e/<storySlug>.spec.ts` or updated feature spec) tests the story's user flows (not just `smoke.spec.ts` / login) and that `.define/evidence/` contains Desktop and Mobile PNG snapshot evidence of the **changed feature screens** (flag missing feature E2E/screenshots as `serious` in `.define/review.json`). Note the evidence files in `.define/mr.md`.
 - Output `.define/review.json` as:

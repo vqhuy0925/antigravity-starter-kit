@@ -138,25 +138,11 @@ function commitWithAiIdentity({ ghClient, worktreePath, message, model, harnessV
   );
 }
 
-/**
- * Commit staged changes as AI Agent with mandatory Level 4 trailers.
- * Always excludes `.define/` temporary runner files from git history.
- */
-function commitAsAiAgent({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli = 'agy' }) {
-  ghClient.git(['add', '-A', '--', '.', ':!.define'], worktreePath);
-  const staged = ghClient.git(['diff', '--cached', '--name-only'], worktreePath);
-  if (!staged) return false;
-
-  commitWithAiIdentity({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli });
-  return true;
-}
-
 module.exports = {
   globToRegex,
   matchesAny,
   isPathAllowedForStage,
   verifyWorktreeRails,
-  commitAsAiAgent,
   commitWithAiIdentity,
   isTestFile,
 };

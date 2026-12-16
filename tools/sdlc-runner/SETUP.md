@@ -108,10 +108,24 @@ Edit `sdlc-level4.config.json` and update:
 | `worktreeRoot`, `logDir`, `releaseRoot` | Paths inside `$runnerHome` (e.g. `./.sdlc-worktrees`, `./.sdlc-logs`, `./.sdlc-releases`) |
 | `projects.<name>.repoPath` | Path to each dedicated clone from Step 3 |
 | `projects.<name>.baseBranch` | Base branch (`main` for `acme-backend` and `acme-ui`) |
-| `projects.<name>.checkCommand` | Verification command (`.\gradlew.bat test` for backend; `npm run lint && npm run test:unit` for UI) |
+| `requires` | Versions the machine must have, for example `{ "node": ">=22.22.0" }`. Only `node` and only `>=x.y.z` are understood. Checked before every stage |
+| `maxRepairRounds` | How many times the agent may repair a red gate in the same worktree before a person is called (default `2`). Give a number, or an object such as `{ "default": 2, "build": 3 }` for one value per stage |
+| `checkTimeoutMinutes`, `e2eTimeoutMinutes`, `deployTimeoutMinutes` | Time limits in minutes (defaults `20`, `15`, `30`). The first two can also be set per project and per repository. A command that runs longer is stopped together with everything it started |
+| `projects.<name>.repos.<repo>.checkCommand` | Verification command (`.\gradlew.bat test` for backend; `npm run lint && npm run test:unit` for UI) |
+| `projects.<name>.repos.<repo>.setupCommand` | Run once in each new worktree before the agent starts (install packages, generate test keys). Keep it out of `checkCommand`. A failing setup blocks the card as `environment` |
+| `projects.<name>.repos.<repo>.preflight` | List of `{ "name", "command" }`. The runner runs each one before Build and Verify; exit code 0 is green |
+| `projects.<name>.repos.<repo>.generatedPaths` | Globs for tracked files that tools rewrite (a generated `openapi.json`, a lock file). They never fail a stage. In a stage that writes code they are committed when the agent changed them; in a read-only stage the runner puts them back |
+| `projects.<name>.repos.<repo>.protectedPaths` | Globs for files the gates depend on (build files, test and lint configuration). If a repair round changes one, the runner stops and calls a person. A change the Build agent makes is allowed, and is named in the "Build Done" comment (`Protected files changed: ...`). The pull request body of Verify names the protected files the story changed and the test files it deleted (`Test files deleted: ...`) |
 | `projects.<name>.deployCommand` | Staging deploy command (or `null` while running Define → Verify only) |
-| `projects.<name>.rollbackCommand` | Command run automatically if post-deploy health checks fail |
+| `projects.<name>.deployRepo` | The clone that `deployCommand` and `rollbackCommand` run in. Required when the project has several repositories and a `deployCommand` |
+| `projects.<name>.deployPreflight` | Same shape as `preflight`, run before the release (registry login, SSH to the host) |
+| `projects.<name>.rollbackCommand` | Command run automatically if the deploy or the post-deploy health checks fail |
 | `projects.<name>.healthChecks` | Array of `{ "url": "http://localhost:8092/..." }` endpoints |
+| `projects.<name>.healthTimeoutSeconds` | How long the runner keeps probing the health checks, every 10 seconds, before it calls them red (default `180`). `0` means one probe and no waiting |
+
+`*` in `generatedPaths` and `protectedPaths` matches any characters, slashes included. There is no `**`. Write `*openapi.json`, not `**/openapi.json`.
+
+Every command the runner starts as a gate (`checkCommand`, `e2eCommand`, `setupCommand`) gets these environment variables: `CI=1`, `SDLC_CARD` (the card number), `SDLC_STORY_SLUG` and `SDLC_EVIDENCE_DIR` (where the story's screenshots go). The deploy and rollback commands get `SDLC_CHANGED_REPOS`, and `{changedRepos}` in the command text is replaced by the same list: the repositories whose pull request for this story is merged.
 
 Update `roles.json` with your `PO`, `Dev`, `QE`, and `Govern` usernames, and review `plan-policy.json` (which escalates `*customer*`, `*medical*`, `*changeLog*`, `*jwt*`, and `quasar.config.ts` by default).
 
@@ -124,6 +138,8 @@ Verify all CLIs, credentials, and target paths:
 ```powershell
 node tools/sdlc-runner/cli.js doctor --config D:\Dev\sdlc-runner\sdlc-level4.config.json
 ```
+
+`doctor` also runs every `requires`, `preflight` and `deployPreflight` entry and prints one line for each. The runner runs the same checks before each stage, so a green `doctor` means the stages will not stop for the machine.
 
 Run a safe dry-run poll (no Trello edits, pushes, or deploys):
 
@@ -158,6 +174,10 @@ $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -Repetiti
 Register-ScheduledTask -TaskName 'antigravity-sdlc-level4' -Action $action -Trigger $trigger
 ```
 
+Run **one runner per board**. Two runners on the same board are not supported.
+
+At the start of each poll the runner first tidies up. It posts failure reports that Trello would not take earlier. It removes an `ai-working:<stage>` label when no runner holds it any more: the runner stopped, or the claim is older than `lockMinutes` (default 60). It also checks the cards that carry `ai-blocked:env` or `ai-blocked:base-red` and removes the label when the cause has cleared. With `--dry-run` it only reports what it would do.
+
 ---
 
 ## Human-in-the-Loop Labels on Trello
@@ -169,6 +189,26 @@ Register-ScheduledTask -TaskName 'antigravity-sdlc-level4' -Action $action -Trig
 | `release:approved` | `ReleaseAuthorizers` | Triggers staging deploy + health checks for a `release-ready` card |
 | `decision:fix` | PO | Sends a diagnosed `Operate` card back to `Idea` to be fixed |
 | `decision:schedule` / `decision:dismiss` | PO | Closes the `Operate` finding and triggers `Learn` |
+| `ai-blocked:env` | Runner | The machine does not meet a requirement. Clears by itself when the runner finds the cause fixed (see Troubleshooting) |
+| `ai-blocked:base-red` | Runner | The base branch fails the same command as the story. Clears by itself when the base is green again |
+| `ai-<stage>-failed` | Runner | The stage failed after its repair rounds. A person reads the comment and removes the label to run the stage again |
+| `defect` + `base-red` | Runner | One card in the backlog list for a red base branch (see Troubleshooting). A person may add `base-red` to a card that repairs the base; that card is not blocked by the red base |
+
+`buildAuthors` and `releaseAuthorizers` are not enforced. The runner posts to Trello with a person's own token, so it cannot tell a person's label from its own. Treat the board's permissions as the control.
+
+---
+
+## Files the runner keeps
+
+All under `logDir` unless noted.
+
+| File | What it holds | If you delete it |
+|---|---|---|
+| `runs/` | The full output of every command and agent run | Safe. You lose the logs the failure comments point to |
+| `base-checks/` | Results of the base-branch check, one file per repository, commit and command | Safe. The runner measures the base again |
+| `cards/<card>.jsonl` | One line per step, gate, repair round and outcome for the card. Learn reads it | Safe. Learn then has only the comments |
+| `runner-state.json` | Which card a runner is working on, which cards are blocked and why, failure reports not yet posted | Safe while no runner is running. Blocked cards are then checked with every preflight set; a report not yet posted is lost |
+| `<releaseRoot>/<project>/cards/<card>.json` | What the release did for the card: deployed, released or rolled back | Do not delete. It is what stops a card from being deployed or rolled back twice |
 
 ---
 
@@ -176,6 +216,19 @@ Register-ScheduledTask -TaskName 'antigravity-sdlc-level4' -Action $action -Trig
 
 - **`Missing Trello credentials`**: Restart your terminal after setting `TRELLO_API_KEY` / `TRELLO_TOKEN` so the new environment variables are loaded.
 - **`invalid model selection` from `agy`**: Remove explicit model overrides (`"model": null`, `"stageModels": {}`) or pick exact names listed by `agy models`.
-- **`ai-<stage>-failed` label on a card**: Check the JSONL session log under `<logDir>/runs/` for the error, fix the issue, remove the `ai-<stage>-failed` label from the card, and the next poll retries it.
-- **`Rails rejected ... output`**: The agent modified a file outside the stage's allowed boundary or wrote a secret-like string; inspect the card comment and session log before retrying.
-- **Staging rollback triggered**: An `Incident` card is automatically created in the `Operate` list with the failing health-check URLs and rollback output.
+- **`ai-<stage>-failed` label on a card**: Read the comment (it names the class, the cause and what to do next) and the log it points to, fix the cause, remove the `ai-<stage>-failed` label from the card, and the next poll retries it.
+- **`Rails rejected ... output`**: The agent modified a file outside the stage's allowed boundary or wrote a secret-like string. The runner first asks the agent to repair it; if the rounds run out, inspect the card comment and the log before retrying.
+- **Staging rollback triggered**: An `Incident` card is automatically created in the backlog list with the failing health-check URLs and rollback output. The card gets `release-failed` and `ai-release-failed`. To release again, fix the cause, then remove `ai-release-failed` (with `release:approved` still on the card). Until then the release record stops a second deploy or rollback.
+
+Every failure comment starts with a class. What to do for each:
+
+- **`environment`** (label `ai-blocked:env`): The machine is not ready: a `requires` entry, a `preflight` or `deployPreflight` command, a `setupCommand`, a command that cannot start, or a release clone that is not clean. Read the cause and fix the machine (install the version, log in to the registry, remove local changes in the clone). Do nothing to the card: the runner checks again at each poll, removes the label itself and goes on. No agent run was spent.
+- **`base-red`** (label `ai-blocked:base-red`): The base branch fails the same command as the story, so the story is not at fault. The runner opens one card with labels `defect` and `base-red` in the backlog list, with the failing output, and no second one while it is open. Repair the base through that card. The card that repairs the base must carry the label `base-red` (add it yourself); it skips the base check, and its own checks must be fully green. When the base is green again the runner removes `ai-blocked:base-red` from the blocked cards and comments on the defect card. Closing the defect card is your decision.
+- **`story-red`** (label `ai-<stage>-failed`): A gate was still red after `maxRepairRounds` rounds. The work is kept and pushed on the story branch; the comment gives the branch and the last commit. Read the full log, fix by hand on that branch or correct the card, then remove the label.
+- **`needs-human`** (label `ai-<stage>-failed`): A repair round changed a `protectedPaths` file or deleted a test. The runner will not let the agent decide that. Look at the commit on the branch, keep or revert the change, then remove the label.
+- **`agent`** (label `ai-<stage>-failed`): The agent CLI exited with an error or timed out, twice. Run `agy --version`, check your login and quota, then remove the label.
+- **`harness`** (label `ai-<stage>-failed`): The runner itself failed: Trello, GitHub or git. Work that was already pushed is kept. Read the comment, fix the access or network problem, remove the label. If Trello was not reachable, the runner keeps the report and posts it at the next poll; the stage is not run again before that.
+
+Release. A release deploys only the repositories whose pull request for the story is merged. While a pull request is still open the release waits. The release clones must have no local changes and no commits that are not on `origin/<base>`. If `deployCommand` ran and the runner stopped before the health result was written, nothing deploys again until a person checks staging and sets the labels by hand.
+
+Learn pushes a branch only when it proposes a change to the harness. A lesson without a change is only a comment on the card.
