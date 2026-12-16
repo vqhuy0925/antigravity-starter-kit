@@ -1,0 +1,117 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const WORKING_PREFIX = 'ai-working:';
+
+function defaultIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+/**
+ * Small persisted state: claims (who is working on a card), cards blocked for a
+ * reason that can clear by itself, and failure reports not yet posted.
+ * Stored whole in `<logDir>/runner-state.json`, re-read on every access and
+ * written through a temp file and a rename so a crash cannot leave half a file.
+ */
+class RunnerState {
+  constructor({ logDir, now = () => Date.now(), isAlive = defaultIsAlive, pid = process.pid }) {
+    this.file = path.join(logDir, 'runner-state.json');
+    this.now = now;
+    this.isAlive = isAlive;
+    this.pid = pid;
+  }
+
+  _load() {
+    let data = {};
+    try {
+      data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+    } catch {
+      data = {};
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) data = {};
+    return {
+      claims: data.claims && typeof data.claims === 'object' ? data.claims : {},
+      blocked: data.blocked && typeof data.blocked === 'object' ? data.blocked : {},
+      pendingReports: data.pendingReports && typeof data.pendingReports === 'object' ? data.pendingReports : {},
+    };
+  }
+
+  _save(data) {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.${this.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, this.file);
+  }
+
+  _update(fn) {
+    const data = this._load();
+    fn(data);
+    this._save(data);
+  }
+
+  recordClaim(cardId, stage) {
+    this._update((d) => { d.claims[`${cardId}:${stage}`] = { pid: this.pid, at: this.now() }; });
+  }
+
+  clearClaim(cardId, stage) {
+    this._update((d) => { delete d.claims[`${cardId}:${stage}`]; });
+  }
+
+  isClaimStale(cardId, stage, lockMinutes) {
+    const record = this._load().claims[`${cardId}:${stage}`];
+    if (!record) return true;
+    if (!this.isAlive(record.pid)) return true;
+    return this.now() - record.at > lockMinutes * 60 * 1000;
+  }
+
+  setBlocked(cardId, { label, stage, detail, repos = [] }) {
+    this._update((d) => { d.blocked[cardId] = { label, stage, detail, repos }; });
+  }
+
+  getBlocked(cardId) {
+    return this._load().blocked[cardId] || null;
+  }
+
+  clearBlocked(cardId) {
+    this._update((d) => { delete d.blocked[cardId]; });
+  }
+
+  addPendingReport(cardId, { labels, comment }) {
+    this._update((d) => { d.pendingReports[cardId] = { labels, comment }; });
+  }
+
+  getPendingReports() {
+    return Object.entries(this._load().pendingReports).map(([cardId, r]) => ({ cardId, labels: r.labels, comment: r.comment }));
+  }
+
+  clearPendingReport(cardId) {
+    this._update((d) => { delete d.pendingReports[cardId]; });
+  }
+}
+
+/** Remove `ai-working:<stage>` labels whose claim is stale. dryRun reports without removing. */
+async function releaseStaleClaims({ trello, cards, state, lockMinutes, dryRun }) {
+  const released = [];
+  for (const card of cards) {
+    for (const label of card.labels || []) {
+      if (!label.name.startsWith(WORKING_PREFIX)) continue;
+      const stage = label.name.slice(WORKING_PREFIX.length);
+      if (!state.isClaimStale(card.id, stage, lockMinutes)) continue;
+      if (!dryRun) {
+        await trello.removeLabelFromCard(card.id, label.name);
+        state.clearClaim(card.id, stage);
+      }
+      released.push({ card, stage });
+    }
+  }
+  return released;
+}
+
+module.exports = { RunnerState, releaseStaleClaims, defaultIsAlive };
