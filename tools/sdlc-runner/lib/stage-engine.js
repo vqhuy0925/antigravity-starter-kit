@@ -1,0 +1,697 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { getRepairRounds, getStageModel } = require('./config');
+const { runPreflight } = require('./preflight');
+const { takeSnapshot, changedSince, restoreChanges, commitPaths } = require('./snapshot');
+const { matchesAny, isTestFile } = require('./rails');
+const { StageFailure, formatFailureComment, tailOutput } = require('./failure');
+const { appendCardEvent } = require('./events');
+const { getBaseResult } = require('./base-check');
+const { prepareStageWorkspace } = require('./gemini');
+const { AI_COMMENT_PREFIX } = require('./trello');
+const {
+  runShellCommand,
+  resolveSkillDir,
+  getProjectRepos,
+  getWorkspaceDocsDir,
+  getReposContext,
+  createProjectWorktrees,
+  removeProjectWorktrees,
+  verifyProjectRails,
+} = require('../stages/common');
+
+const SEP = '\u0000';
+
+const NEXT_ENVIRONMENT = 'Fix the machine as the cause says. The runner checks again at each poll and goes on by itself when it is green.';
+const NEXT_BASE_RED = 'The base branch fails the same command; repair it first. The runner checks the base again at each poll and goes on by itself when it is green.';
+
+/** What the engine keeps about a run that callbacks do not need to see. */
+const internals = new WeakMap();
+
+function priv(run) {
+  return internals.get(run);
+}
+
+function now(run) {
+  const clock = run.def.ctx.now;
+  return clock ? clock() : Date.now();
+}
+
+function createRun(def) {
+  const { config, card } = def.ctx;
+  const run = {
+    worktreePath: path.join(config.worktreeRoot, def.worktreeName),
+    worktrees: [],
+    snapshot: null,
+    roundsUsed: 0,
+    checkpoints: [],
+    restored: [],
+    data: {},
+    def,
+    /** A log file under `<logDir>/runs/` for a gate or command of this stage. */
+    logPathFor(name) {
+      const stamp = new Date(now(run)).toISOString().replace(/[:.]/g, '-');
+      const safe = String(name).replace(/[^A-Za-z0-9._-]+/g, '-');
+      return path.join(config.logDir, 'runs', `${card.idShort}-${def.name}-${safe}-${stamp}.log`);
+    },
+  };
+  internals.set(run, { worktreesAttempted: false, keepWorktree: false, pushError: null });
+  return run;
+}
+
+function logEvent(run, name, result, startedAt, logPath = null) {
+  const { config, card } = run.def.ctx;
+  try {
+    appendCardEvent(config.logDir, card.idShort, { stage: run.def.name, name, result, ms: now(run) - startedAt, logPath });
+  } catch (_) {
+    // The event log is a record, never a reason to fail a stage.
+  }
+}
+
+function toFailure(err) {
+  if (err instanceof StageFailure) return err;
+  const message = err && err.message ? err.message : String(err);
+  return new StageFailure({ failureClass: 'harness', cause: message, output: (err && err.stack) || '' });
+}
+
+function hasCardLabel(card, name) {
+  return (card.labels || []).some((l) => l.name === name);
+}
+
+function displayPath(wt, file) {
+  return wt.relDir ? `${wt.relDir}/${file}` : file;
+}
+
+// ---- tree state -------------------------------------------------------------------------------
+
+function isTracked(gh, wt, file) {
+  return Boolean(gh.git(['--literal-pathspecs', 'ls-files', '--', file], wt.wtPath));
+}
+
+/** Content hashes of every dirty file, and the content itself, so a later step can be undone exactly. */
+function captureTree(run) {
+  const { gh } = run.def.ctx;
+  const hashes = takeSnapshot(gh, run.worktrees);
+  const saved = new Map();
+  for (const wt of run.worktrees) {
+    const prefix = `${wt.key}${SEP}`;
+    for (const key of hashes.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      const full = path.join(wt.wtPath, key.slice(prefix.length));
+      saved.set(key, fs.existsSync(full) && fs.statSync(full).isFile() ? fs.readFileSync(full) : null);
+    }
+  }
+  return { hashes, saved };
+}
+
+/** Changes since `snap`, without files that appeared and vanished again (neither on disk nor tracked). */
+function changesSince(run, snap) {
+  const { gh } = run.def.ctx;
+  const all = changedSince(gh, run.worktrees, snap.hashes);
+  const result = {};
+  for (const wt of run.worktrees) {
+    result[wt.key] = (all[wt.key] || []).filter(
+      (f) => fs.existsSync(path.join(wt.wtPath, f)) || isTracked(gh, wt, f)
+    );
+  }
+  return result;
+}
+
+/**
+ * Put changed files back as they were at `snap`: a file dirty then gets its old content, any other
+ * goes back to HEAD (untracked ones are deleted). `trackedOnly` leaves untracked files alone.
+ * Returns the restored paths per repository.
+ */
+function restoreTo(run, snap, changedByRepo, { trackedOnly }) {
+  const { gh } = run.def.ctx;
+  const restored = {};
+  for (const wt of run.worktrees) {
+    restored[wt.key] = [];
+    const toHead = [];
+    for (const file of changedByRepo[wt.key] || []) {
+      if (trackedOnly && !isTracked(gh, wt, file)) continue;
+      const key = `${wt.key}${SEP}${file}`;
+      if (!snap.saved.has(key)) {
+        toHead.push(file);
+        continue;
+      }
+      const full = path.join(wt.wtPath, file);
+      const content = snap.saved.get(key);
+      if (content === null) fs.rmSync(full, { recursive: true, force: true });
+      else {
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      }
+      restored[wt.key].push(file);
+    }
+    restored[wt.key].push(...restoreChanges(gh, wt, toHead));
+  }
+  return restored;
+}
+
+function judgeRails(run, stage, changedByRepo) {
+  const { gh } = run.def.ctx;
+  return verifyProjectRails({
+    gh, proj: run.def.proj, worktrees: run.worktrees, stage, storySlug: run.def.storySlug, changedByRepo,
+  });
+}
+
+function railsFailure(rails, snap) {
+  const first = rails.violations[0];
+  const more = rails.violations.length > 1 ? ` (and ${rails.violations.length - 1} more)` : '';
+  return { gate: 'rails', cause: `${first}${more}`, output: rails.violations.join('\n'), logPath: null, uncommitted: snap };
+}
+
+/** Commit what changed as a local checkpoint, one commit per repository. Nothing in dryRun. */
+function checkpoint(run, changedByRepo, message, stage) {
+  const { gh, config, dryRun } = run.def.ctx;
+  if (dryRun) return;
+  for (const wt of run.worktrees) {
+    const sha = commitPaths({
+      gh,
+      wt,
+      paths: changedByRepo[wt.key] || [],
+      message,
+      model: getStageModel(config, stage),
+      harnessVersion: config.harnessVersion,
+      runBy: config.runBy,
+      cli: config.cli,
+    });
+    if (sha) run.checkpoints.push(sha);
+  }
+}
+
+// ---- lifecycle points -------------------------------------------------------------------------
+
+/** Point 2: preflight. Red is class environment, before any worktree exists. */
+async function checkPreflight(run) {
+  const { def } = run;
+  if (!def.preflight) return;
+  const startedAt = now(run);
+  const { config, runCmd } = def.ctx;
+  const res = await runPreflight({ config, proj: def.proj, set: def.preflight, runCmd });
+  logEvent(run, 'preflight', res.ok ? 'green' : 'red', startedAt);
+  if (res.ok) return;
+  throw new StageFailure({
+    failureClass: 'environment',
+    cause: `preflight ${res.failures.map((f) => f.name).join(', ')} failed`,
+    output: res.failures.map((f) => `${f.name}: ${f.detail}`).join('\n'),
+  });
+}
+
+/** Point 3: worktrees, then each repository's setupCommand; tracked files setup dirtied are restored. */
+async function prepareWorkspace(run) {
+  const { def } = run;
+  const { gh, config } = def.ctx;
+  const runCmd = def.ctx.runCmd || runShellCommand;
+  priv(run).worktreesAttempted = true;
+  run.worktrees = createProjectWorktrees({
+    gh,
+    proj: def.proj,
+    worktreePath: run.worktreePath,
+    branchName: def.branchName,
+    fromOrigin: def.fromOrigin === undefined ? true : def.fromOrigin,
+  });
+  for (const wt of run.worktrees) {
+    if (!wt.setupCommand) continue;
+    const startedAt = now(run);
+    const before = captureTree(run);
+    const timeoutMs = (wt.checkTimeoutMinutes || config.checkTimeoutMinutes || 20) * 60 * 1000;
+    const logPath = run.logPathFor(`setup-${wt.key}`);
+    const res = await runCmd(wt.setupCommand, wt.wtPath, timeoutMs, null, logPath);
+    restoreTo(run, before, changesSince(run, before), { trackedOnly: true });
+    logEvent(run, `setup-${wt.key}`, res.ok ? 'green' : 'red', startedAt, logPath);
+    if (!res.ok) {
+      const why = res.startFailed ? 'could not start' : res.timedOut ? 'timed out' : `failed (exit ${res.exitCode})`;
+      throw new StageFailure({
+        failureClass: 'environment',
+        cause: `setupCommand ${why} in ${wt.key}: ${wt.setupCommand}`,
+        output: tailOutput(String(res.stdout || '').trim() ? res.stdout : res.stderr),
+        logPath,
+      });
+    }
+  }
+}
+
+/** Run the agent CLI; a non-zero exit or a timeout gets one more run, then class agent. */
+async function runAgent(run, { stage, skill, files }) {
+  const { gemini, card, config } = run.def.ctx;
+  fs.rmSync(path.join(run.worktreePath, '.define', 'skill'), { recursive: true, force: true });
+  prepareStageWorkspace({
+    worktreePath: run.worktreePath,
+    skillDir: resolveSkillDir(config, skill),
+    files: { 'card.json': card, ...(files || {}) },
+  });
+  let res = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    res = (await gemini.runStage({ stage, worktreePath: run.worktreePath, cardId: card.idShort })) || {};
+    if (res.exitCode === 0 && !res.timedOut) return res;
+    if (res.startFailed) {
+      throw new StageFailure({
+        failureClass: 'environment',
+        cause: `agent CLI (${config.cli || 'agy'}) could not start for ${stage}`,
+        output: tailOutput(res.stderr || res.stdout || ''),
+        logPath: res.logPath || null,
+      });
+    }
+  }
+  const why = res.timedOut ? 'timed out' : `exited ${res.exitCode}`;
+  throw new StageFailure({
+    failureClass: 'agent',
+    cause: `agent CLI (${config.cli || 'agy'}) ${why} twice in ${stage}`,
+    output: tailOutput(res.stderr || res.stdout || ''),
+    logPath: res.logPath || null,
+  });
+}
+
+/** An agent step. Returns a red `rails` gate, or null. */
+async function runAgentStep(run, step) {
+  const { def } = run;
+  const { card } = def.ctx;
+  const startedAt = now(run);
+  if (step.skipIf && step.skipIf(run)) {
+    logEvent(run, step.name, 'skipped', startedAt);
+    return null;
+  }
+  const snap = captureTree(run);
+  run.snapshot = snap.hashes;
+  const res = await runAgent(run, { stage: step.stage, skill: step.skill, files: step.files ? step.files(run) : {} });
+  const changed = changesSince(run, snap);
+
+  if (step.readOnly) {
+    const restored = restoreTo(run, snap, changed, { trackedOnly: false });
+    for (const wt of run.worktrees) {
+      for (const file of restored[wt.key]) {
+        if (!matchesAny(file, wt.generatedPaths || [])) run.restored.push(displayPath(wt, file));
+      }
+    }
+    logEvent(run, step.name, 'ok', startedAt, res.logPath);
+    return null;
+  }
+
+  const rails = judgeRails(run, step.stage, changed);
+  if (!rails.ok) {
+    logEvent(run, step.name, 'rails-red', startedAt, res.logPath);
+    return railsFailure(rails, snap);
+  }
+  const message = step.commitMessage || `wip(${def.proj.name}): ${def.name} checkpoint for #${card.idShort}`;
+  checkpoint(run, changed, message, step.stage);
+  logEvent(run, step.name, 'ok', startedAt, res.logPath);
+  return null;
+}
+
+function findRepo(run, key) {
+  const repos = getProjectRepos(run.def.proj);
+  return repos.find((r) => r.key === key) || repos[0];
+}
+
+/**
+ * A gate step. Tracked files it dirtied are put back. Returns a red gate, or null when green.
+ * A command that cannot start is class environment; a red the base branch shares is class base-red.
+ */
+async function runGate(run, step) {
+  const { def } = run;
+  const { gh, config, card } = def.ctx;
+  const startedAt = now(run);
+  const before = captureTree(run);
+  let res;
+  try {
+    res = (await step.run(run)) || {};
+  } finally {
+    restoreTo(run, before, changesSince(run, before), { trackedOnly: true });
+  }
+  const logPath = res.logPath || null;
+  if (res.ok) {
+    logEvent(run, step.name, 'green', startedAt, logPath);
+    return null;
+  }
+  if (res.startFailed) {
+    logEvent(run, step.name, 'start-failed', startedAt, logPath);
+    throw new StageFailure({
+      failureClass: 'environment',
+      cause: `${step.name}: command could not start${res.repo ? ` in ${res.repo}` : ''}${res.command ? `: ${res.command}` : ''}`,
+      output: res.output || '',
+      logPath,
+    });
+  }
+  if (step.blameBase && !hasCardLabel(card, 'base-red')) {
+    const repo = findRepo(run, res.repo);
+    const command = res.command || repo.checkCommand;
+    const runCmd = def.ctx.runCmd || runShellCommand;
+    const base = await getBaseResult({ gh, repo, command, config, runCmd });
+    if (!base.ok) {
+      logEvent(run, step.name, 'base-red', startedAt, base.logPath);
+      const failure = new StageFailure({
+        failureClass: 'base-red',
+        cause: `${step.name} is red on ${repo.baseBranch} too (${repo.key} at ${base.sha.slice(0, 7)}): ${command}`,
+        output: base.output,
+        logPath: base.logPath,
+      });
+      failure.repos = [repo.key];
+      throw failure;
+    }
+  }
+  logEvent(run, step.name, 'red', startedAt, logPath);
+  return { gate: step.name, cause: res.cause || 'red', output: res.output || '', logPath, repo: res.repo, command: res.command };
+}
+
+/** The rails a repair round is judged by: the last writing agent step up to the red one, else `repair`. */
+function repairRailsStage(steps, redIndex) {
+  for (let i = redIndex; i >= 0; i--) {
+    const step = steps[i];
+    if (step.type === 'agent' && !step.readOnly) return step.stage;
+  }
+  return 'repair';
+}
+
+/** Protected paths changed, and test files deleted, by a repair round. */
+function protectedChanges(run, changedByRepo) {
+  const { gh } = run.def.ctx;
+  const found = [];
+  for (const wt of run.worktrees) {
+    for (const file of changedByRepo[wt.key] || []) {
+      if (matchesAny(file, wt.protectedPaths || [])) {
+        found.push(`${displayPath(wt, file)} (protected path)`);
+      } else if (isTestFile(file) && !fs.existsSync(path.join(wt.wtPath, file)) && isTracked(gh, wt, file)) {
+        found.push(`${displayPath(wt, file)} (test file deleted)`);
+      }
+    }
+  }
+  return found;
+}
+
+function failureText(red) {
+  let output = red.output || '';
+  if (red.logPath && fs.existsSync(red.logPath)) {
+    try {
+      output = fs.readFileSync(red.logPath, 'utf8');
+    } catch (_) {
+      // Keep the output the gate returned.
+    }
+  }
+  return `# ${red.gate} failed: ${red.cause}\n\n${output}\n`;
+}
+
+function repairContext(run) {
+  const { def } = run;
+  const repos = getReposContext(def.proj);
+  return {
+    project: def.proj.name,
+    docsDir: getWorkspaceDocsDir(def.proj),
+    storySlug: def.storySlug,
+    branchName: def.branchName,
+    ...(repos ? { repos } : {}),
+  };
+}
+
+/** Run every gate step up to and including `redIndex` again. The first red one, or null. */
+async function rerunGates(run, redIndex) {
+  const steps = run.def.steps;
+  for (let i = 0; i <= redIndex; i++) {
+    if (steps[i].type !== 'gate') continue;
+    const red = await runGate(run, steps[i]);
+    if (red) return red;
+  }
+  return null;
+}
+
+/**
+ * Repair rounds for the red gate at `redIndex`, until every gate up to it is green or the rounds
+ * are used. Throws StageFailure (needs-human, story-red, agent, environment, base-red) otherwise.
+ */
+async function repairGate(run, redIndex, failure) {
+  const { def } = run;
+  const { config, card } = def.ctx;
+  const maxRounds = getRepairRounds(config, def.name);
+  const railsStage = repairRailsStage(def.steps, redIndex);
+  let current = failure;
+  // Changes not committed yet (a red rails gate) are judged again from where they started.
+  let base = failure.uncommitted || null;
+
+  while (run.roundsUsed < maxRounds) {
+    run.roundsUsed += 1;
+    const n = run.roundsUsed;
+    const name = `repair-${n}`;
+    const startedAt = now(run);
+    const snap = base || captureTree(run);
+    run.snapshot = snap.hashes;
+    const res = await runAgent(run, {
+      stage: 'repair',
+      skill: 'sdlc-repair',
+      files: { 'failure.md': failureText(current), 'context.json': repairContext(run) },
+    });
+    const changed = changesSince(run, snap);
+    const rails = judgeRails(run, railsStage, changed);
+    if (!rails.ok) {
+      current = railsFailure(rails, snap);
+      base = snap;
+      logEvent(run, name, 'rails-red', startedAt, res.logPath);
+      continue;
+    }
+    base = null;
+    const touched = protectedChanges(run, changed);
+    checkpoint(run, changed, `wip(${def.proj.name}): ${def.name} repair ${n} for #${card.idShort}`, railsStage);
+    if (touched.length > 0) {
+      logEvent(run, name, 'needs-human', startedAt, res.logPath);
+      throw new StageFailure({
+        failureClass: 'needs-human',
+        cause: `repair round ${n} changed what the gate depends on: ${touched.join(', ')}`,
+        output: current.output,
+        logPath: current.logPath,
+      });
+    }
+    current = await rerunGates(run, redIndex);
+    logEvent(run, name, current ? 'red' : 'green', startedAt, res.logPath);
+    if (!current) {
+      fs.rmSync(path.join(run.worktreePath, '.define', 'failure.md'), { force: true });
+      return;
+    }
+  }
+
+  if (current.uncommitted) priv(run).keepWorktree = true;
+  throw new StageFailure({
+    failureClass: 'story-red',
+    cause: `${current.gate}: ${current.cause}`,
+    output: current.output,
+    logPath: current.logPath,
+  });
+}
+
+/** Point 4: the steps in order. Returns a runner step's `stop` result, or null. */
+async function runSteps(run) {
+  const steps = run.def.steps;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (step.type === 'runner') {
+      const startedAt = now(run);
+      const res = await step.run(run);
+      const stop = res && res.stop;
+      logEvent(run, step.name, stop ? 'stop' : 'ok', startedAt);
+      if (stop) return stop;
+      continue;
+    }
+    let red;
+    if (step.type === 'agent') red = await runAgentStep(run, step);
+    else if (step.type === 'gate') red = await runGate(run, step);
+    else throw new Error(`Unknown step type '${step.type}' in stage ${run.def.name}`);
+    if (red) await repairGate(run, i, red);
+  }
+  return null;
+}
+
+/** Point 5: push every repository whose branch has commits no remote branch has. A failure keeps the worktree. */
+function pushWork(run) {
+  const { gh, dryRun } = run.def.ctx;
+  if (dryRun) return;
+  for (const wt of run.worktrees) {
+    try {
+      const ahead = Number(gh.git(['rev-list', '--count', 'HEAD', '--not', '--remotes=origin'], wt.wtPath) || 0);
+      if (ahead > 0) gh.pushBranch(wt.wtPath, run.def.branchName);
+    } catch (err) {
+      priv(run).pushError = `${wt.key}: ${err.message || err}`;
+      priv(run).keepWorktree = true;
+    }
+  }
+}
+
+function headSha(run) {
+  if (run.worktrees.length === 0) return null;
+  try {
+    return run.def.ctx.gh.git(['rev-parse', '--short', 'HEAD'], run.worktrees[0].wtPath);
+  } catch (_) {
+    return null;
+  }
+}
+
+function failureLabel(stageName, failureClass) {
+  if (failureClass === 'environment') return 'ai-blocked:env';
+  if (failureClass === 'base-red') return 'ai-blocked:base-red';
+  return `ai-${stageName}-failed`;
+}
+
+function buildComment(run, failure) {
+  const { def } = run;
+  const p = priv(run);
+  const defaultNext = failure.failureClass === 'environment' ? NEXT_ENVIRONMENT
+    : failure.failureClass === 'base-red' ? NEXT_BASE_RED
+      : def.nextOnFailure;
+  let comment = formatFailureComment({
+    stage: def.name,
+    idShort: def.ctx.card.idShort,
+    failureClass: failure.failureClass,
+    cause: failure.cause,
+    rounds: run.roundsUsed,
+    branchName: run.worktrees.length > 0 ? def.branchName : null,
+    sha: headSha(run),
+    next: failure.next || defaultNext,
+    output: failure.output,
+    logPath: failure.logPath,
+  });
+  if (p.keepWorktree) {
+    const why = p.pushError ? `the push failed (${p.pushError})` : 'the last changes are not committed';
+    comment += `\n\nWorktree kept at \`${run.worktreePath}\`: ${why}.`;
+  }
+  return comment;
+}
+
+/** Point 7: labels, the comment (not twice), blocked state; a Trello error stores a pending report. */
+async function reportFailure(run, failure) {
+  const { def } = run;
+  const { card, trello, state, dryRun } = def.ctx;
+  const failureClass = failure.failureClass;
+  const blocked = failureClass === 'environment' || failureClass === 'base-red';
+  const result = { status: blocked ? 'blocked' : 'failed', failureClass, error: failure.cause };
+  if (dryRun) return result;
+
+  const label = failureLabel(def.name, failureClass);
+  const comment = buildComment(run, failure);
+  if (blocked) state.setBlocked(card.id, { label, stage: def.name, detail: failure.cause, repos: failure.repos || [] });
+  try {
+    await trello.addLabelToCard(card.id, label, blocked ? 'orange' : 'red');
+    const comments = (await trello.getCardComments(card.id)) || [];
+    const newestAi = comments.find((c) => String(c.text || '').startsWith(AI_COMMENT_PREFIX));
+    if (!newestAi || String(newestAi.text).trim() !== comment.trim()) {
+      await trello.addComment(card.id, comment);
+    }
+  } catch (_) {
+    state.addPendingReport(card.id, { labels: [label], comment });
+  }
+  return result;
+}
+
+/** Point 6: the stage's own success handler; an exception gets one more call, then class harness. */
+async function finishGreen(run) {
+  const startedAt = now(run);
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const result = await run.def.onSuccess(run);
+      logEvent(run, 'onSuccess', 'ok', startedAt);
+      return result;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  logEvent(run, 'onSuccess', 'error', startedAt);
+  return reportFailure(run, new StageFailure({
+    failureClass: 'harness',
+    cause: `the success handler failed twice: ${lastError && lastError.message ? lastError.message : lastError}`,
+    output: (lastError && lastError.stack) || '',
+  }));
+}
+
+function stopAsFailure(stop) {
+  if (!stop || !stop.failureClass || (stop.status !== 'failed' && stop.status !== 'blocked')) return null;
+  return new StageFailure({ failureClass: stop.failureClass, cause: stop.error || stop.failureClass });
+}
+
+/** Points 2 to 7. Resolves to the stage result. */
+async function execute(run) {
+  const { def } = run;
+  let failure = null;
+  let stop = null;
+  try {
+    await checkPreflight(run);
+    await prepareWorkspace(run);
+    stop = await runSteps(run);
+  } catch (err) {
+    failure = toFailure(err);
+  }
+
+  try {
+    pushWork(run);
+  } catch (err) {
+    priv(run).pushError = err.message || String(err);
+    priv(run).keepWorktree = true;
+  }
+  if (!failure && priv(run).pushError) {
+    failure = new StageFailure({ failureClass: 'harness', cause: `push failed: ${priv(run).pushError}` });
+  }
+  if (!failure) failure = stopAsFailure(stop);
+
+  if (failure) return reportFailure(run, failure);
+  if (stop) return stop;
+  if (def.ctx.dryRun) return { status: 'dry-run', branchName: def.branchName };
+  return finishGreen(run);
+}
+
+/** Point 8: release the claim and remove the worktrees, unless they are kept for a person to read. */
+async function cleanup(run) {
+  const { def } = run;
+  const { card, trello, state, gh, dryRun } = def.ctx;
+  try {
+    await trello.releaseClaim(card.id, def.name, dryRun);
+  } catch (_) {
+    // The stale-claim pass at the next poll removes a label left behind.
+  }
+  state.clearClaim(card.id, def.name);
+  const p = priv(run);
+  if (p.worktreesAttempted && !p.keepWorktree) {
+    removeProjectWorktrees({ gh, proj: def.proj, worktreePath: run.worktreePath });
+  }
+}
+
+function outcomeName(result) {
+  return result && result.failureClass ? `${result.status}:${result.failureClass}` : (result && result.status) || 'unknown';
+}
+
+/**
+ * The lifecycle every stage shares (spec 3.2): claim, preflight, worktrees and setup, steps with
+ * checkpoints and repair rounds, push, then the success handler or the failure report.
+ * Rejects only when the cleanup itself cannot run.
+ */
+async function runStage(def) {
+  const run = createRun(def);
+  const { card, trello, state, dryRun } = def.ctx;
+  const startedAt = now(run);
+
+  state.recordClaim(card.id, def.name);
+  let claimed;
+  try {
+    claimed = await trello.claimCard(card, def.name, dryRun);
+  } catch (err) {
+    // Nothing was done yet: the next poll tries again.
+    state.clearClaim(card.id, def.name);
+    return { status: 'failed', failureClass: 'harness', error: `claim failed: ${err.message || err}` };
+  }
+  if (!claimed) {
+    state.clearClaim(card.id, def.name);
+    return { status: 'skipped', reason: 'already claimed or failed' };
+  }
+
+  let result;
+  try {
+    result = await execute(run);
+  } catch (err) {
+    // Reporting itself failed (for example the runner state could not be written).
+    result = { status: 'failed', failureClass: 'harness', error: err.message || String(err) };
+  } finally {
+    await cleanup(run);
+  }
+  logEvent(run, 'outcome', outcomeName(result), startedAt);
+  return result;
+}
+
+module.exports = { runStage, repairGate, reportFailure };

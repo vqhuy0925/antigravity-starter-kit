@@ -43,9 +43,9 @@ const TRELLO_METHODS = [
   'moveCardToList', 'getCardComments', 'getCardsInList', 'createCard', 'uploadAttachment',
 ];
 
-/** Records every call into `.calls` as [method, ...args]. */
+/** Records every call into `.calls` as [method, ...args]. `getCardComments` returns `.comments` (newest first). */
 function fakeTrello() {
-  const trello = { calls: [], _failures: {} };
+  const trello = { calls: [], comments: [], _failures: {} };
   trello.failNext = (method, error) => {
     trello._failures[method] = error;
   };
@@ -58,7 +58,8 @@ function fakeTrello() {
         throw failure;
       }
       if (method === 'claimCard') return true;
-      if (method === 'getCardComments' || method === 'getCardsInList') return [];
+      if (method === 'getCardComments') return trello.comments;
+      if (method === 'getCardsInList') return [];
       return undefined;
     };
   }

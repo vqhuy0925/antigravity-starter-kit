@@ -12,6 +12,7 @@ const STAGE_PROMPTS = {
   build: 'Follow .define/skill/SKILL.md to build the feature described in .define/context.json along its agreed plan.',
   review: 'Follow .define/skill/SKILL.md to review the change described in .define/context.json.',
   fix: 'Follow .define/skill/FIX.md to fix the findings in .define/review.json.',
+  repair: 'Follow .define/skill/SKILL.md to repair the failure described in .define/failure.md.',
   route: 'Follow .define/skill/ROUTE.md as the reviewer for the aspect named in .define/route-context.json.',
   deploy: 'Follow .define/skill/SKILL.md to write release notes and judge the risk of the staging release in .define/context.json.',
   operate: 'Follow .define/skill/SKILL.md to diagnose the finding in .define/card.json (comments in .define/notes.json) without modifying source code.',

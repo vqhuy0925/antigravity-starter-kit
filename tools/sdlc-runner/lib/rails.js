@@ -65,6 +65,7 @@ function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', stor
       );
     case 'build':
     case 'fix':
+    case 'repair':
       return true;
     case 'review':
     case 'route':

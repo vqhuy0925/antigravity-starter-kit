@@ -1,0 +1,498 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const { makeTempDir, makeGitFixture, fakeTrello, fakeAgent, git } = require('./fakes');
+const { GitHubClient } = require('../../tools/sdlc-runner/lib/github');
+const { loadConfig } = require('../../tools/sdlc-runner/lib/config');
+const { RunnerState } = require('../../tools/sdlc-runner/lib/claims');
+const { readCardEvents } = require('../../tools/sdlc-runner/lib/events');
+const { runStage } = require('../../tools/sdlc-runner/lib/stage-engine');
+
+const BRANCH = 'sdlc/7-x';
+
+function write(dir, rel, content) {
+  const full = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content);
+}
+
+function read(dir, rel) {
+  const full = path.join(dir, rel);
+  return fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : null;
+}
+
+/** An agent script entry that writes files (null deletes) and exits 0. */
+function writes(files, exitCode = 0) {
+  return async ({ worktreePath }) => {
+    for (const [rel, content] of Object.entries(files)) {
+      if (content === null) fs.rmSync(path.join(worktreePath, rel), { force: true });
+      else write(worktreePath, rel, content);
+    }
+    return { exitCode, timedOut: false };
+  };
+}
+
+/**
+ * A single-repository def on a real git fixture. `opts`: files (fixture), repo (project keys),
+ * raw (top-level config keys), agent (script), card (card fields), def (def fields).
+ */
+function makeDef(opts = {}) {
+  const fixture = makeGitFixture({ files: opts.files || { 'README.md': 'x\n' } });
+  const root = makeTempDir();
+  const configPath = path.join(root, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    worktreeRoot: path.join(root, 'worktrees'),
+    logDir: path.join(root, 'logs'),
+    branchPrefix: 'sdlc/',
+    harnessVersion: 'test',
+    runBy: 'tester',
+    ...(opts.raw || {}),
+    projects: { 'acme-app': { repoPath: fixture.repoPath, baseBranch: 'main', docsDir: 'docs/stories', ...(opts.repo || {}) } },
+  }));
+  const config = loadConfig(configPath);
+  const proj = config.projects['acme-app'];
+  const trello = fakeTrello();
+  const agent = fakeAgent(opts.agent || []);
+  const state = new RunnerState({ logDir: config.logDir });
+  const card = { id: 'card-7', idShort: 7, name: 'x', labels: [], ...(opts.card || {}) };
+  const def = {
+    name: 'build',
+    ctx: { card, config, trello, gh: new GitHubClient(), gemini: agent, telegram: null, dryRun: false, state, runCmd: opts.runCmd },
+    proj,
+    branchName: BRANCH,
+    storySlug: '7-x',
+    worktreeName: '7-build',
+    fromOrigin: false,
+    preflight: null,
+    steps: [],
+    onSuccess: async () => ({ status: 'built' }),
+    nextOnFailure: 'Read the log, then remove the label to try again.',
+    ...(opts.def || {}),
+  };
+  return { def, config, proj, trello, agent, state, card, ...fixture, worktreePath: path.join(config.worktreeRoot, '7-build') };
+}
+
+function agentStep(extra = {}) {
+  return { type: 'agent', name: 'build-agent', stage: 'build', skill: 'sdlc-build', files: () => ({ 'context.json': {} }), ...extra };
+}
+
+function gateStep(run, extra = {}) {
+  return { type: 'gate', name: 'check', run, ...extra };
+}
+
+const alwaysRed = async () => ({ ok: false, cause: 'tests failed', output: 'FAIL src/a.test.js' });
+
+function originBranchExists(originPath) {
+  return Boolean(git(['branch', '--list', BRANCH], originPath).trim());
+}
+
+function originLog(originPath) {
+  return git(['log', '--format=%s', BRANCH], originPath);
+}
+
+function originFiles(originPath) {
+  return git(['log', '--name-only', '--format=', 'main..' + BRANCH], originPath);
+}
+
+function labelCalls(trello) {
+  return trello.calls.filter((c) => c[0] === 'addLabelToCard').map((c) => c[2]);
+}
+
+function commentCalls(trello) {
+  return trello.calls.filter((c) => c[0] === 'addComment').map((c) => c[2]);
+}
+
+test('green run: agent, gate, push, onSuccess', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.steps = [agentStep(), gateStep(async () => ({ ok: true }))];
+  t.def.onSuccess = async (run) => ({ status: 'built', checkpoints: run.checkpoints.length });
+  const result = await runStage(t.def);
+  assert.deepStrictEqual(result, { status: 'built', checkpoints: 1 });
+  assert.match(originFiles(t.originPath), /src\/a\.js/);
+  assert.ok(!labelCalls(t.trello).includes('ai-build-failed'));
+  assert.ok(!fs.existsSync(t.worktreePath), 'worktree removed');
+  assert.ok(t.trello.calls.some((c) => c[0] === 'releaseClaim'));
+});
+
+test('preflight red blocks without an agent run', async () => {
+  const t = makeDef({ raw: { requires: { node: '>=999.0.0' } } });
+  t.def.preflight = 'repo';
+  t.def.steps = [agentStep()];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.failureClass, 'environment');
+  assert.strictEqual(t.agent.calls.length, 0);
+  assert.ok(labelCalls(t.trello).includes('ai-blocked:env'));
+  assert.strictEqual(t.state.getBlocked(t.card.id).label, 'ai-blocked:env');
+  assert.ok(!fs.existsSync(t.worktreePath), 'no worktree directory left');
+});
+
+test('dryRun pushes nothing and writes nothing to Trello', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.ctx.dryRun = true;
+  t.def.steps = [agentStep(), gateStep(alwaysRed)];
+  await runStage(t.def);
+  assert.ok(!originBranchExists(t.originPath));
+  assert.deepStrictEqual(t.trello.calls.map((c) => c[0]), ['claimCard', 'releaseClaim']);
+});
+
+test('every step lands in the card event log', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.steps = [agentStep(), gateStep(async () => ({ ok: true }))];
+  await runStage(t.def);
+  const events = readCardEvents(t.config.logDir, t.card.idShort);
+  const names = events.map((e) => e.name);
+  assert.ok(names.includes('build-agent'));
+  assert.ok(names.includes('check'));
+  assert.ok(names.includes('outcome'));
+  for (const e of events) {
+    assert.strictEqual(e.stage, 'build');
+    assert.ok(typeof e.ms === 'number');
+    assert.ok('result' in e);
+  }
+});
+
+test('agent failing once is retried, failing twice is class agent', async () => {
+  const once = makeDef({ agent: [writes({}, 1), writes({ 'src/a.js': 'a\n' })] });
+  once.def.steps = [agentStep()];
+  const ok = await runStage(once.def);
+  assert.strictEqual(ok.status, 'built');
+  assert.strictEqual(once.agent.calls.length, 2);
+
+  const twice = makeDef({ agent: [writes({}, 1), writes({}, 1)] });
+  twice.def.steps = [agentStep()];
+  const failed = await runStage(twice.def);
+  assert.strictEqual(failed.status, 'failed');
+  assert.strictEqual(failed.failureClass, 'agent');
+  assert.ok(labelCalls(twice.trello).includes('ai-build-failed'));
+});
+
+test('work is kept and repaired when a gate is red', async () => {
+  let failureDuringRepair = null;
+  const t = makeDef({
+    agent: [
+      writes({ 'src/a.js': 'bad' }),
+      async (args) => {
+        failureDuringRepair = read(args.worktreePath, '.define/failure.md');
+        return writes({ 'src/a.js': 'good' })(args);
+      },
+    ],
+  });
+  let rounds = null;
+  t.def.steps = [
+    agentStep(),
+    gateStep(async (run) => (read(run.worktreePath, 'src/a.js') === 'good'
+      ? { ok: true }
+      : { ok: false, cause: 'tests failed', output: 'expected good, got bad' })),
+  ];
+  t.def.onSuccess = async (run) => {
+    rounds = run.roundsUsed;
+    return { status: 'built' };
+  };
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'built');
+  assert.strictEqual(t.agent.calls[1].stage, 'repair');
+  assert.ok(failureDuringRepair, '.define/failure.md existed during the repair call');
+  assert.match(failureDuringRepair, /^# check failed: tests failed/);
+  assert.match(failureDuringRepair, /expected good, got bad/);
+  const log = originLog(t.originPath);
+  assert.match(log, /build checkpoint for #7/);
+  assert.match(log, /build repair 1 for #7/);
+  assert.strictEqual(rounds, 1);
+});
+
+test('rounds used up ends story-red with the work pushed', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.steps = [agentStep(), gateStep(alwaysRed)];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'failed');
+  assert.strictEqual(result.failureClass, 'story-red');
+  assert.strictEqual(t.agent.calls.length, 3);
+  assert.ok(labelCalls(t.trello).includes('ai-build-failed'));
+  const comments = commentCalls(t.trello);
+  assert.strictEqual(comments.length, 1);
+  assert.ok(comments[0].startsWith('**AI Agent — Build failed (#7): story-red**'), comments[0]);
+  assert.ok(comments[0].includes('Tried: 2 repair round(s)'));
+  assert.match(originFiles(t.originPath), /src\/a\.js/);
+});
+
+test('a gate that cannot start is environment, not a repair', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.steps = [agentStep(), gateStep(async () => ({ ok: false, startFailed: true, command: 'chk', output: "'chk' is not recognized" }))];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'environment');
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(t.agent.calls.length, 1);
+  assert.ok(labelCalls(t.trello).includes('ai-blocked:env'));
+});
+
+function baseRedRunCmd(worktreeRoot) {
+  return async (command, cwd) => {
+    if (command === 'chk' && path.resolve(cwd).startsWith(path.resolve(worktreeRoot))) {
+      return { ok: false, exitCode: 1, stdout: 'base is red too', stderr: '' };
+    }
+    return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+  };
+}
+
+test('base red stops with base-red and no repair round', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.ctx.runCmd = baseRedRunCmd(t.config.worktreeRoot);
+  t.def.steps = [agentStep(), gateStep(async () => ({ ok: false, repo: 'default', command: 'chk', output: 'red' }), { blameBase: true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.failureClass, 'base-red');
+  assert.ok(labelCalls(t.trello).includes('ai-blocked:base-red'));
+  assert.strictEqual(t.state.getBlocked(t.card.id).label, 'ai-blocked:base-red');
+  assert.strictEqual(t.agent.calls.length, 1);
+  assert.match(commentCalls(t.trello)[0], /base is red too/);
+});
+
+test('a card labelled base-red is not blocked by a red base', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })], card: { labels: [{ name: 'base-red' }] }, raw: { maxRepairRounds: 1 } });
+  t.def.ctx.runCmd = baseRedRunCmd(t.config.worktreeRoot);
+  t.def.steps = [agentStep(), gateStep(async () => ({ ok: false, repo: 'default', command: 'chk', output: 'red' }), { blameBase: true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'story-red');
+  assert.strictEqual(t.agent.calls.length, 2);
+});
+
+test('a repair round that edits a protected path stops as needs-human', async () => {
+  const t = makeDef({
+    files: { 'README.md': 'x\n', 'build.config.js': 'strict\n' },
+    repo: { protectedPaths: ['build.config.js'] },
+    agent: [writes({ 'src/a.js': 'a\n' }), writes({ 'build.config.js': 'lenient\n' })],
+  });
+  t.def.steps = [agentStep(), gateStep(alwaysRed)];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'needs-human');
+  assert.strictEqual(t.agent.calls.length, 2);
+  assert.match(commentCalls(t.trello)[0], /build\.config\.js/);
+  assert.match(originFiles(t.originPath), /build\.config\.js/);
+  assert.match(originLog(t.originPath), /build repair 1 for #7/);
+});
+
+test('a repair round that deletes a test file stops as needs-human', async () => {
+  const t = makeDef({
+    files: { 'README.md': 'x\n', 'test/a.test.js': 'assert(false)\n' },
+    agent: [writes({ 'src/a.js': 'a\n' }), writes({ 'test/a.test.js': null })],
+  });
+  t.def.steps = [agentStep(), gateStep(alwaysRed)];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'needs-human');
+  assert.match(commentCalls(t.trello)[0], /test\/a\.test\.js/);
+});
+
+test('read-only agent step: changes are restored and the stage goes on', async () => {
+  const t = makeDef({
+    files: { 'README.md': 'x\n', 'api/openapi.json': '{}\n' },
+    repo: { generatedPaths: ['api/openapi.json'] },
+    agent: [writes({ 'api/openapi.json': '{"changed":true}\n', 'README.md': 'rewritten\n' })],
+  });
+  let status = null;
+  let restored = null;
+  t.def.steps = [agentStep({ name: 'review', stage: 'review', skill: 'sdlc-verify', readOnly: true })];
+  t.def.onSuccess = async (run) => {
+    status = run.def.ctx.gh.getChangedFiles(run.worktreePath).filter((f) => !f.startsWith('.define/'));
+    restored = run.restored;
+    return { status: 'reviewed' };
+  };
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'reviewed');
+  assert.deepStrictEqual(status, []);
+  assert.deepStrictEqual(restored, ['README.md']);
+});
+
+test('rails red on a writing step is repaired', async () => {
+  let failureDuringRepair = null;
+  const t = makeDef({
+    agent: [
+      writes({ 'src/oops.js': 'x\n' }),
+      async (args) => {
+        failureDuringRepair = read(args.worktreePath, '.define/failure.md');
+        return writes({ 'src/oops.js': null, 'docs/stories/7-x/intent.md': '# Intent\n' })(args);
+      },
+    ],
+  });
+  t.def.name = 'define';
+  t.def.steps = [agentStep({ name: 'define-agent', stage: 'define', skill: 'sdlc-define' })];
+  t.def.onSuccess = async () => ({ status: 'defined' });
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'defined');
+  assert.match(failureDuringRepair, /src\/oops\.js/);
+  const files = originFiles(t.originPath);
+  assert.match(files, /docs\/stories\/7-x\/intent\.md/);
+  assert.doesNotMatch(files, /oops/);
+});
+
+test('files a gate dirties are not committed', async () => {
+  const t = makeDef({ files: { 'README.md': 'x\n', 'yarn.lock': 'v1\n' }, agent: [writes({ 'src/a.js': 'a\n' })] });
+  let status = null;
+  t.def.steps = [agentStep(), gateStep(async (run) => {
+    write(run.worktreePath, 'yarn.lock', 'v2 rewritten by the tool\n');
+    return { ok: true };
+  })];
+  t.def.onSuccess = async (run) => {
+    status = run.def.ctx.gh.getChangedFiles(run.worktreePath).filter((f) => !f.startsWith('.define/'));
+    return { status: 'built' };
+  };
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'built');
+  assert.doesNotMatch(originFiles(t.originPath), /yarn\.lock/);
+  assert.deepStrictEqual(status, []);
+});
+
+test('onSuccess throwing twice is harness and the work stays pushed', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  let calls = 0;
+  t.def.steps = [agentStep()];
+  t.def.onSuccess = async () => {
+    calls += 1;
+    throw new Error('gh pr create failed');
+  };
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'harness');
+  assert.strictEqual(calls, 2);
+  assert.match(originFiles(t.originPath), /src\/a\.js/);
+  assert.ok(labelCalls(t.trello).includes('ai-build-failed'));
+});
+
+test('onSuccess throwing once is called again and succeeds', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  let calls = 0;
+  t.def.steps = [agentStep()];
+  t.def.onSuccess = async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('flaky');
+    return { status: 'built' };
+  };
+  const result = await runStage(t.def);
+  assert.deepStrictEqual(result, { status: 'built' });
+  assert.strictEqual(calls, 2);
+});
+
+test('unreachable Trello stores a pending report', async () => {
+  const t = makeDef({ raw: { maxRepairRounds: 0 } });
+  t.def.steps = [gateStep(alwaysRed)];
+  t.trello.failNext('addLabelToCard', new Error('fetch failed'));
+  t.trello.failNext('addComment', new Error('fetch failed'));
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'story-red');
+  const pending = t.state.getPendingReports();
+  assert.strictEqual(pending.length, 1);
+  assert.strictEqual(pending[0].cardId, t.card.id);
+  assert.deepStrictEqual(pending[0].labels, ['ai-build-failed']);
+  assert.ok(pending[0].comment.startsWith('**AI Agent — Build failed (#7): story-red**'));
+});
+
+test('a failed push keeps the worktree and names its path', async () => {
+  const t = makeDef({ raw: { maxRepairRounds: 0 }, agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.steps = [agentStep(), gateStep(async () => {
+    fs.renameSync(t.originPath, `${t.originPath}-gone`);
+    return { ok: false, cause: 'tests failed', output: 'FAIL' };
+  })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'story-red');
+  assert.ok(fs.existsSync(path.join(t.worktreePath, 'src', 'a.js')), 'worktree kept');
+  const texts = [...commentCalls(t.trello), ...t.state.getPendingReports().map((r) => r.comment)];
+  assert.ok(texts.some((c) => c.includes(t.worktreePath)), texts.join('\n---\n'));
+});
+
+test('the same failure comment is not posted twice', async () => {
+  const t = makeDef({ raw: { maxRepairRounds: 0 } });
+  t.def.steps = [gateStep(alwaysRed)];
+  await runStage(t.def);
+  const posted = commentCalls(t.trello)[0];
+  assert.ok(posted);
+
+  t.trello.calls.length = 0;
+  t.trello.comments = [{ id: 'c1', author: 'ai', text: posted }, { id: 'c0', author: 'po', text: 'older' }];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'story-red');
+  assert.strictEqual(commentCalls(t.trello).length, 0);
+  assert.ok(labelCalls(t.trello).includes('ai-build-failed'));
+});
+
+test('a stage interrupted before the push resumes from its local checkpoints', async () => {
+  // Run 1 stops for good inside the gate, after the agent's checkpoint and before the push,
+  // as a killed process would: the promise never settles and nothing after it runs.
+  // No newline in the content: a checkout may turn it into CRLF.
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'checkpointed' })] });
+  let reachedGate;
+  const atGate = new Promise((resolve) => { reachedGate = resolve; });
+  t.def.steps = [agentStep(), gateStep(() => {
+    reachedGate();
+    return new Promise(() => {});
+  })];
+  runStage(t.def);
+  await atGate;
+  assert.ok(!originBranchExists(t.originPath), 'nothing was pushed');
+
+  let seen = null;
+  const agent2 = fakeAgent([async ({ worktreePath }) => {
+    seen = read(worktreePath, 'src/a.js');
+    return { exitCode: 0, timedOut: false };
+  }]);
+  const state2 = new RunnerState({ logDir: t.config.logDir });
+  const def2 = { ...t.def, ctx: { ...t.def.ctx, gemini: agent2, trello: fakeTrello(), state: state2 }, steps: [agentStep()] };
+  const result = await runStage(def2);
+  assert.strictEqual(seen, 'checkpointed');
+  assert.strictEqual(result.status, 'built');
+  assert.match(originFiles(t.originPath), /src\/a\.js/);
+});
+
+test('a red setupCommand is environment; tracked files it dirtied are restored', async () => {
+  const red = makeDef({ repo: { setupCommand: 'setup' }, runCmd: async () => ({ ok: false, exitCode: 2, stdout: 'no keys', stderr: '' }) });
+  red.def.steps = [agentStep()];
+  const result = await runStage(red.def);
+  assert.strictEqual(result.failureClass, 'environment');
+  assert.strictEqual(red.agent.calls.length, 0);
+
+  let lockSeenByAgent = null;
+  const dirty = makeDef({
+    files: { 'README.md': 'x\n', 'yarn.lock': 'v1' },
+    repo: { setupCommand: 'setup' },
+    runCmd: async (command, cwd) => {
+      write(cwd, 'yarn.lock', 'v2');
+      return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+    },
+    agent: [async (args) => {
+      lockSeenByAgent = read(args.worktreePath, 'yarn.lock');
+      return writes({ 'src/a.js': 'a\n' })(args);
+    }],
+  });
+  dirty.def.steps = [agentStep()];
+  const ok = await runStage(dirty.def);
+  assert.strictEqual(ok.status, 'built');
+  assert.strictEqual(lockSeenByAgent, 'v1');
+  assert.doesNotMatch(originFiles(dirty.originPath), /yarn\.lock/);
+});
+
+test('a repair round is judged by the rails of the step it repairs', async () => {
+  // Define may write only its story folder; a repair that writes source code instead stays red.
+  const t = makeDef({
+    agent: [
+      writes({ 'src/oops.js': 'x\n' }),
+      writes({ 'src/oops.js': null, 'src/other.js': 'y\n' }),
+      writes({ 'src/third.js': 'z\n' }),
+    ],
+  });
+  t.def.name = 'define';
+  t.def.steps = [agentStep({ name: 'define-agent', stage: 'define', skill: 'sdlc-define' })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'story-red');
+  assert.strictEqual(t.agent.calls.length, 3);
+  assert.ok(!originBranchExists(t.originPath), 'nothing outside the story folder was committed or pushed');
+  assert.ok(fs.existsSync(path.join(t.worktreePath, 'src', 'other.js')), 'worktree kept: rails red at the end');
+  assert.match(commentCalls(t.trello)[0], /Worktree kept at/);
+});
+
+test('repair has a prompt and may write like build', () => {
+  const { STAGE_PROMPTS } = require('../../tools/sdlc-runner/lib/gemini');
+  const { isPathAllowedForStage } = require('../../tools/sdlc-runner/lib/rails');
+  assert.strictEqual(STAGE_PROMPTS.repair, 'Follow .define/skill/SKILL.md to repair the failure described in .define/failure.md.');
+  assert.strictEqual(isPathAllowedForStage('src/a.js', 'repair', {}), true);
+});
