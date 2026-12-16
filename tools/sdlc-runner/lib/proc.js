@@ -97,7 +97,7 @@ function runCommand({ command, args = null, cwd, env = null, timeoutMs, logPath 
     let timer = null;
     let graceTimer = null;
 
-    const finish = (code) => {
+    const finish = (code, signal = null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -109,6 +109,7 @@ function runCommand({ command, args = null, cwd, env = null, timeoutMs, logPath 
         ok: exitCode === 0 && !timedOut && !spawnError,
         exitCode,
         timedOut,
+        signal: signal || null,
         startFailed,
         stdout,
         stderr,
@@ -152,7 +153,7 @@ function runCommand({ command, args = null, cwd, env = null, timeoutMs, logPath 
       if (logStream) logStream.write(`${err.message}\n`);
       finish(1);
     });
-    child.on('close', (code) => finish(code));
+    child.on('close', (code, signal) => finish(code, signal));
 
     if (timeoutMs) {
       timer = setTimeout(() => {

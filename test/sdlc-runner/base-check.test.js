@@ -140,3 +140,47 @@ test('a worktree left by a crashed run is replaced', async () => {
   assert.strictEqual(res.cached, false);
   assert.ok(!fs.existsSync(stale));
 });
+
+for (const [name, result] of [
+  ['timed out', { ok: false, exitCode: 1, timedOut: true, stdout: 'partial', stderr: '' }],
+  ['killed by a signal', { ok: false, exitCode: 1, signal: 'SIGKILL', stdout: 'partial', stderr: '' }],
+]) {
+  test(`a command that ${name} is environment and is not cached`, async () => {
+    const s = setup();
+    s.behavior.run = () => result;
+    await assert.rejects(
+      getBaseResult({ gh: s.gh, repo: s.repo, command: 'npm test', config: s.config, runCmd: s.runCmd }),
+      (err) => err instanceof StageFailure && err.failureClass === 'environment'
+        && /npm test/.test(err.cause) && err.logPath && /partial/.test(err.output),
+    );
+    assert.deepStrictEqual(cacheFiles(s.config), []);
+  });
+}
+
+test('the timeout cause names the minutes', async () => {
+  const s = setup();
+  s.behavior.run = () => ({ ok: false, exitCode: 1, timedOut: true, stdout: '', stderr: '' });
+  await assert.rejects(
+    getBaseResult({ gh: s.gh, repo: s.repo, command: 'npm test', config: s.config, runCmd: s.runCmd }),
+    (err) => /20 minutes/.test(err.cause),
+  );
+});
+
+test('a failing worktree removal does not replace a green result, which stays cached', async () => {
+  const s = setup();
+  s.gh.removeWorktree = () => { throw new Error('file lock'); };
+  s.behavior.run = () => ({ ok: true, exitCode: 0, stdout: 'ok', stderr: '' });
+  const res = await getBaseResult({ gh: s.gh, repo: s.repo, command: 'npm test', config: s.config, runCmd: s.runCmd });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(cacheFiles(s.config).length, 1);
+});
+
+test('a failing worktree removal does not replace the primary StageFailure', async () => {
+  const s = setup();
+  s.gh.removeWorktree = () => { throw new Error('file lock'); };
+  s.behavior.run = () => ({ ok: false, exitCode: 127, startFailed: true, stdout: '', stderr: 'not found' });
+  await assert.rejects(
+    getBaseResult({ gh: s.gh, repo: s.repo, command: 'npm test', config: s.config, runCmd: s.runCmd }),
+    (err) => err instanceof StageFailure && err.failureClass === 'environment',
+  );
+});

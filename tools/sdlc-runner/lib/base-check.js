@@ -58,10 +58,13 @@ async function getBaseResult({ gh, repo, command, config, runCmd = runShellComma
       }
     }
     const res = await runCmd(command, worktreePath, timeoutMs, null, logPath);
-    if (res.startFailed) {
+    // Not a measurement of the base branch: the command did not start, hung, or was killed.
+    if (res.startFailed || res.timedOut || res.signal) {
+      const why = res.timedOut ? `timed out after ${timeoutMs / 60000} minutes`
+        : res.signal ? `was killed (${res.signal})` : 'could not start';
       throw new StageFailure({
         failureClass: 'environment',
-        cause: `command could not start on ${repo.baseBranch} (${repo.key}): ${command}`,
+        cause: `command ${why} on ${repo.baseBranch} (${repo.key}): ${command}`,
         output: resultOutput(res),
         logPath,
       });
@@ -71,7 +74,8 @@ async function getBaseResult({ gh, repo, command, config, runCmd = runShellComma
     fs.writeFileSync(cacheFile, JSON.stringify({ ok: result.ok, output: result.output, logPath }), 'utf8');
     return result;
   } finally {
-    gh.removeWorktree(repo.repoPath, worktreePath);
+    // A cleanup failure (for example a file lock) never replaces the result or the error.
+    try { gh.removeWorktree(repo.repoPath, worktreePath); } catch (_) { /* swallowed */ }
   }
 }
 
