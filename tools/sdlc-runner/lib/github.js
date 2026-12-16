@@ -65,6 +65,17 @@ class GitHubClient {
     return worktreePath;
   }
 
+  /** A worktree at `ref` with no branch. An old one at the same path (a crashed run) is removed first. */
+  createDetachedWorktree({ repoPath, worktreePath, ref }) {
+    fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+    if (fs.existsSync(worktreePath)) {
+      this.execFn(this.gitBin, ['worktree', 'remove', '--force', worktreePath], { cwd: repoPath });
+    }
+    this.git(['worktree', 'prune'], repoPath);
+    this.git(['worktree', 'add', '--detach', worktreePath, ref], repoPath);
+    return worktreePath;
+  }
+
   removeWorktree(repoPath, worktreePath) {
     if (!fs.existsSync(worktreePath)) return;
     this.execFn(this.gitBin, ['worktree', 'remove', '--force', worktreePath], { cwd: repoPath });
