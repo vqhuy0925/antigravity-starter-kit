@@ -54,8 +54,21 @@ class GitHubClient {
     }
     this.git(['fetch', 'origin', '--prune'], repoPath);
 
+    this.git(['worktree', 'prune'], repoPath);
+
     const remoteCheck = this.execFn(this.gitBin, ['ls-remote', '--heads', 'origin', branchName], { cwd: repoPath });
-    if (remoteCheck.status === 0 && remoteCheck.stdout.trim()) {
+    const remoteExists = remoteCheck.status === 0 && Boolean(remoteCheck.stdout.trim());
+    const ok = (args) => this.execFn(this.gitBin, args, { cwd: repoPath }).status === 0;
+    const localExists = ok(['rev-parse', '--verify', '--quiet', `refs/heads/${branchName}`]);
+    // Unpushed checkpoints must survive: reuse the local branch unless it is strictly behind the remote
+    // (an ancestor of it, not equal). A diverged branch is kept too, never reset.
+    const localBehindRemote = localExists && remoteExists
+      && ok(['merge-base', '--is-ancestor', `refs/heads/${branchName}`, `origin/${branchName}`])
+      && !ok(['merge-base', '--is-ancestor', `origin/${branchName}`, `refs/heads/${branchName}`]);
+
+    if (localExists && !localBehindRemote) {
+      this.git(['worktree', 'add', worktreePath, branchName], repoPath);
+    } else if (remoteExists) {
       this.git(['worktree', 'add', '-B', branchName, worktreePath, `origin/${branchName}`], repoPath);
     } else if (fromOrigin) {
       this.git(['worktree', 'add', '-B', branchName, worktreePath, `origin/${baseBranch}`], repoPath);

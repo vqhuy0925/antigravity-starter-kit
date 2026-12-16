@@ -152,3 +152,68 @@ test('an untracked file deleted after the snapshot does not break commitPaths', 
   const files = git(['show', '--name-only', '--format=', 'HEAD'], repoPath).trim().split(/\r?\n/);
   assert.deepStrictEqual(files, ['new.txt']);
 });
+
+function worktreeFixture() {
+  const { originPath, repoPath } = makeGitFixture();
+  const gh = new GitHubClient();
+  const wtPath = path.join(path.dirname(repoPath), 'wt', 'story');
+  const make = () => gh.createWorktree({ repoPath, worktreePath: wtPath, branchName: 'sdlc/1-x', baseBranch: 'main', fromOrigin: true });
+  return { originPath, repoPath, gh, wtPath, make };
+}
+
+test('createWorktree keeps local commits that were never pushed', () => {
+  const { repoPath, wtPath, make } = worktreeFixture();
+  make();
+  fs.writeFileSync(path.join(wtPath, 'checkpoint.txt'), 'c\n');
+  git(['add', 'checkpoint.txt'], wtPath);
+  git(['commit', '-m', 'checkpoint: step 1'], wtPath);
+  git(['worktree', 'remove', '--force', wtPath], repoPath);
+  make();
+  assert.ok(fs.existsSync(path.join(wtPath, 'checkpoint.txt')));
+  assert.strictEqual(git(['log', '-1', '--format=%s'], wtPath).trim(), 'checkpoint: step 1');
+});
+
+test('createWorktree still follows the remote when the local branch is behind', () => {
+  const { originPath, repoPath, wtPath, make } = worktreeFixture();
+  make();
+  git(['push', '-u', 'origin', 'sdlc/1-x'], wtPath);
+  git(['worktree', 'remove', '--force', wtPath], repoPath);
+  const other = path.join(path.dirname(repoPath), 'other');
+  git(['clone', originPath, other], path.dirname(repoPath));
+  git(['checkout', 'sdlc/1-x'], other);
+  fs.writeFileSync(path.join(other, 'remote.txt'), 'r\n');
+  git(['add', 'remote.txt'], other);
+  git(['commit', '-m', 'remote work'], other);
+  git(['push', 'origin', 'sdlc/1-x'], other);
+  make();
+  assert.strictEqual(git(['rev-parse', 'HEAD'], wtPath).trim(), git(['rev-parse', 'origin/sdlc/1-x'], repoPath).trim());
+  assert.ok(fs.existsSync(path.join(wtPath, 'remote.txt')));
+});
+
+test('createWorktree does not reset a local branch that has diverged from the remote', () => {
+  const { originPath, repoPath, wtPath, make } = worktreeFixture();
+  make();
+  git(['push', '-u', 'origin', 'sdlc/1-x'], wtPath);
+  fs.writeFileSync(path.join(wtPath, 'local.txt'), 'l\n');
+  git(['add', 'local.txt'], wtPath);
+  git(['commit', '-m', 'local checkpoint'], wtPath);
+  git(['worktree', 'remove', '--force', wtPath], repoPath);
+  const other = path.join(path.dirname(repoPath), 'other');
+  git(['clone', originPath, other], path.dirname(repoPath));
+  git(['checkout', 'sdlc/1-x'], other);
+  fs.writeFileSync(path.join(other, 'remote.txt'), 'r\n');
+  git(['add', 'remote.txt'], other);
+  git(['commit', '-m', 'remote work'], other);
+  git(['push', 'origin', 'sdlc/1-x'], other);
+  make();
+  assert.strictEqual(git(['log', '-1', '--format=%s'], wtPath).trim(), 'local checkpoint');
+  assert.ok(fs.existsSync(path.join(wtPath, 'local.txt')));
+});
+
+test('createWorktree works after the worktree directory was deleted by hand', () => {
+  const { wtPath, make } = worktreeFixture();
+  make();
+  fs.rmSync(wtPath, { recursive: true, force: true });
+  make();
+  assert.ok(fs.existsSync(path.join(wtPath, 'README.md')));
+});
