@@ -237,7 +237,7 @@ async function prepareWorkspace(run) {
 }
 
 /** Run the agent CLI; a non-zero exit or a timeout gets one more run, then class agent. */
-async function runAgent(run, { stage, skill, files }) {
+async function runAgent(run, { stage, skill, files, timeoutMinutes }) {
   const { gemini, card, config } = run.def.ctx;
   fs.rmSync(path.join(run.worktreePath, '.define', 'skill'), { recursive: true, force: true });
   prepareStageWorkspace({
@@ -245,9 +245,11 @@ async function runAgent(run, { stage, skill, files }) {
     skillDir: resolveSkillDir(config, skill),
     files: { 'card.json': card, ...(files || {}) },
   });
+  // Without a limit of the step's own, the agent runner chooses one by stage.
+  const args = { stage, worktreePath: run.worktreePath, cardId: card.idShort, ...(timeoutMinutes ? { timeoutMinutes } : {}) };
   let res = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
-    res = (await gemini.runStage({ stage, worktreePath: run.worktreePath, cardId: card.idShort })) || {};
+    res = (await gemini.runStage(args)) || {};
     if (res.exitCode === 0 && !res.timedOut) return res;
     if (res.startFailed) {
       throw new StageFailure({
@@ -279,7 +281,9 @@ async function runAgentStep(run, step) {
   const snap = captureTree(run);
   run.snapshot = snap.hashes;
   if (!step.readOnly) priv(run).pending = { snap, stage: step.stage };
-  const res = await runAgent(run, { stage: step.stage, skill: step.skill, files: step.files ? step.files(run) : {} });
+  const res = await runAgent(run, {
+    stage: step.stage, skill: step.skill, files: step.files ? step.files(run) : {}, timeoutMinutes: step.timeoutMinutes,
+  });
   const changed = changesSince(run, snap);
 
   if (step.readOnly) {
@@ -353,6 +357,14 @@ async function runGate(run, step) {
         logPath: base.logPath,
       });
       failure.repos = [repo.key];
+      failure.sha = base.sha;
+      if (def.onBaseRed) {
+        try {
+          await def.onBaseRed(run, failure);
+        } catch (_) {
+          // The stage's own report on a red base never changes the class.
+        }
+      }
       throw failure;
     }
   }
@@ -360,13 +372,16 @@ async function runGate(run, step) {
   return { gate: step.name, cause: res.cause || 'red', output: res.output || '', logPath, repo: res.repo, command: res.command };
 }
 
-/** The rails a repair round is judged by: the last writing agent step up to the red one, else `repair`. */
-function repairRailsStage(steps, redIndex) {
+/**
+ * The step a repair round stands in for: the last writing agent step up to the red one, or null.
+ * The round is judged by its rails (else `repair`) and runs with its time limit.
+ */
+function repairedStep(steps, redIndex) {
   for (let i = redIndex; i >= 0; i--) {
     const step = steps[i];
-    if (step.type === 'agent' && !step.readOnly) return step.stage;
+    if (step.type === 'agent' && !step.readOnly) return step;
   }
-  return 'repair';
+  return null;
 }
 
 /** Protected paths changed, and test files deleted, by a repair round. */
@@ -428,7 +443,8 @@ async function repairGate(run, redIndex, failure) {
   const { def } = run;
   const { config, card } = def.ctx;
   const maxRounds = getRepairRounds(config, def.name);
-  const railsStage = repairRailsStage(def.steps, redIndex);
+  const repaired = repairedStep(def.steps, redIndex);
+  const railsStage = repaired ? repaired.stage : 'repair';
   let current = failure;
   // Changes not committed yet (a red rails gate) are judged again from where they started.
   let base = failure.uncommitted || null;
@@ -445,6 +461,7 @@ async function repairGate(run, redIndex, failure) {
       stage: 'repair',
       skill: 'sdlc-repair',
       files: { 'failure.md': failureText(current), 'context.json': repairContext(run) },
+      timeoutMinutes: repaired ? repaired.timeoutMinutes : undefined,
     });
     const changed = changesSince(run, snap);
     const rails = judgeRails(run, railsStage, changed);

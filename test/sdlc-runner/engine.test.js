@@ -251,6 +251,47 @@ test('base red stops with base-red and no repair round', async () => {
   assert.match(commentCalls(t.trello)[0], /base is red too/);
 });
 
+test('a base-red gate calls onBaseRed with the failure; a throwing hook keeps the class', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  t.def.ctx.runCmd = baseRedRunCmd(t.config.worktreeRoot);
+  const seen = [];
+  t.def.onBaseRed = async (run, failure) => {
+    seen.push({ worktreePath: run.worktreePath, failure });
+  };
+  t.def.steps = [agentStep(), gateStep(async () => ({ ok: false, repo: 'default', command: 'chk', output: 'red' }), { blameBase: true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'base-red');
+  assert.strictEqual(seen.length, 1);
+  assert.strictEqual(seen[0].worktreePath, t.worktreePath);
+  assert.strictEqual(seen[0].failure.failureClass, 'base-red');
+  assert.deepStrictEqual(seen[0].failure.repos, ['default']);
+  assert.match(seen[0].failure.sha, /^[0-9a-f]{40}$/);
+  assert.match(seen[0].failure.output, /base is red too/);
+
+  const throwing = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
+  throwing.def.ctx.runCmd = baseRedRunCmd(throwing.config.worktreeRoot);
+  throwing.def.onBaseRed = async () => { throw new Error('Trello down'); };
+  throwing.def.steps = [agentStep(), gateStep(async () => ({ ok: false, repo: 'default', command: 'chk', output: 'red' }), { blameBase: true })];
+  const second = await runStage(throwing.def);
+  assert.strictEqual(second.failureClass, 'base-red');
+  assert.strictEqual(second.status, 'blocked');
+});
+
+test('a repair round runs with the time limit of the step it repairs', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })], raw: { maxRepairRounds: 1 } });
+  t.def.steps = [agentStep({ timeoutMinutes: 90 }), gateStep(alwaysRed)];
+  await runStage(t.def);
+  assert.strictEqual(t.agent.calls.length, 2);
+  assert.strictEqual(t.agent.calls[0].timeoutMinutes, 90);
+  assert.strictEqual(t.agent.calls[1].stage, 'repair');
+  assert.strictEqual(t.agent.calls[1].timeoutMinutes, 90);
+
+  const plain = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })], raw: { maxRepairRounds: 1 } });
+  plain.def.steps = [agentStep(), gateStep(alwaysRed)];
+  await runStage(plain.def);
+  assert.ok(!('timeoutMinutes' in plain.agent.calls[1]), 'no step limit: the agent runner chooses');
+});
+
 test('a card labelled base-red is not blocked by a red base', async () => {
   const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })], card: { labels: [{ name: 'base-red' }] }, raw: { maxRepairRounds: 1 } });
   t.def.ctx.runCmd = baseRedRunCmd(t.config.worktreeRoot);
