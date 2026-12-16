@@ -2,7 +2,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const { spawnSync } = require('child_process');
+const { formatCommandError } = require('./failure');
 
 /**
  * Git + GitHub (`gh`) CLI wrapper with injectable execFn for testing.
@@ -31,7 +33,7 @@ class GitHubClient {
   git(args, cwd, env = null) {
     const res = this.execFn(this.gitBin, args, { cwd, env });
     if (res.status !== 0) {
-      throw new Error(`git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+      throw new Error(formatCommandError(this.gitBin, args, res));
     }
     return res.stdout.trim();
   }
@@ -39,7 +41,7 @@ class GitHubClient {
   gh(args, cwd) {
     const res = this.execFn(this.ghBin, args, { cwd });
     if (res.status !== 0) {
-      throw new Error(`gh ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+      throw new Error(formatCommandError(this.ghBin, args, res));
     }
     return res.stdout.trim();
   }
@@ -76,7 +78,7 @@ class GitHubClient {
   getChangedFiles(worktreePath) {
     const res = this.execFn(this.gitBin, ['status', '--porcelain', '-uall'], { cwd: worktreePath });
     if (res.status !== 0) {
-      throw new Error(`git status --porcelain -uall failed: ${res.stderr || res.stdout}`);
+      throw new Error(formatCommandError(this.gitBin, ['status', '--porcelain', '-uall'], res));
     }
     const raw = (res.stdout || '').replace(/\r?\n$/, '');
     if (!raw) return [];
@@ -102,23 +104,40 @@ class GitHubClient {
       if (parsed.length > 0) return parsed[0];
     }
 
-    const baseArgs = ['pr', 'create', '--base', baseBranch, '--head', branchName, '--title', title, '--body', body];
-    const args = [...baseArgs];
-    for (const label of labels) {
-      // Best-effort ensure label exists in repo; ignore failure (e.g. read-only token)
-      this.execFn(this.ghBin, ['label', 'create', label, '--force'], { cwd: worktreePath });
-      args.push('--label', label);
-    }
+    const bodyFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-pr-')), 'body.md');
+    fs.writeFileSync(bodyFile, body, 'utf8');
     try {
-      const url = this.gh(args, worktreePath);
-      return { url, number: null, state: 'OPEN' };
-    } catch (err) {
-      if (labels.length > 0 && /could not add label/i.test(String(err.message || err))) {
-        const url = this.gh(baseArgs, worktreePath);
-        return { url, number: null, state: 'OPEN' };
+      const baseArgs = ['pr', 'create', '--base', baseBranch, '--head', branchName, '--title', title, '--body-file', bodyFile];
+      const args = [...baseArgs];
+      for (const label of labels) {
+        // Best-effort ensure label exists in repo; ignore failure (e.g. read-only token)
+        this.execFn(this.ghBin, ['label', 'create', label, '--force'], { cwd: worktreePath });
+        args.push('--label', label);
       }
-      throw err;
+      try {
+        const url = this.gh(args, worktreePath);
+        return { url, number: null, state: 'OPEN' };
+      } catch (err) {
+        if (labels.length > 0 && /could not add label/i.test(String(err.message || err))) {
+          const url = this.gh(baseArgs, worktreePath);
+          return { url, number: null, state: 'OPEN' };
+        }
+        throw err;
+      }
+    } finally {
+      fs.rmSync(path.dirname(bodyFile), { recursive: true, force: true });
     }
+  }
+
+  /** State of the newest PR for a branch: 'OPEN' | 'MERGED' | 'CLOSED' | null. */
+  getPullRequestState({ cwd, branchName, baseBranch }) {
+    const out = this.gh(
+      ['pr', 'list', '--head', branchName, '--base', baseBranch, '--state', 'all', '--json', 'state,number,url', '--limit', '1'],
+      cwd
+    );
+    if (!out) return null;
+    const parsed = JSON.parse(out);
+    return parsed.length > 0 ? parsed[0].state : null;
   }
 
   addPrLabels(cwd, prRef, labels = []) {

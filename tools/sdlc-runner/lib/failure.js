@@ -1,0 +1,45 @@
+'use strict';
+
+const FAILURE_CLASSES = ['environment', 'base-red', 'story-red', 'needs-human', 'agent', 'harness'];
+
+class StageFailure extends Error {
+  constructor({ failureClass, cause, output = '', logPath = null, next = null }) {
+    super(cause);
+    this.name = 'StageFailure';
+    this.failureClass = failureClass;
+    this.cause = cause;
+    this.output = output;
+    this.logPath = logPath;
+    this.next = next;
+  }
+}
+
+/** "<bin> <first non-flag arg> failed (exit <n>): <stderr, or stdout when stderr is empty>". Never prints other arguments. */
+function formatCommandError(bin, args, res) {
+  const sub = (args || []).find((a) => !String(a).startsWith('-'));
+  const head = sub === undefined ? bin : `${bin} ${sub}`;
+  const text = String((res.stderr || '').trim() ? res.stderr : res.stdout || '').trim();
+  return `${head} failed (exit ${res.status}): ${text}`;
+}
+
+function tailOutput(text, maxLines = 40, maxChars = 3000) {
+  const lines = String(text || '').split(/\r?\n/);
+  let out = lines.slice(-maxLines).join('\n');
+  if (out.length > maxChars) out = out.slice(out.length - maxChars);
+  return out;
+}
+
+function formatFailureComment({ stage, idShort, failureClass, cause, rounds, branchName, sha, next, output, logPath }) {
+  const stageName = String(stage).charAt(0).toUpperCase() + String(stage).slice(1);
+  const lines = [`**AI Agent — ${stageName} failed (#${idShort}): ${failureClass}**`, '', `Cause: ${cause}`];
+  if (branchName) {
+    lines.push(`Tried: ${rounds || 0} repair round(s); work kept on \`${branchName}\`${sha ? ` (${sha})` : ''}`);
+  }
+  if (next) lines.push(`Next: ${next}`);
+  const tail = tailOutput(output);
+  if (tail.trim()) lines.push('', '```', tail, '```');
+  if (logPath) lines.push('', `Log: ${logPath}`);
+  return lines.join('\n');
+}
+
+module.exports = { FAILURE_CLASSES, StageFailure, formatCommandError, tailOutput, formatFailureComment };
