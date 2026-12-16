@@ -14,9 +14,21 @@ class StageFailure extends Error {
   }
 }
 
+const VALUE_OPTIONS = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace']);
+
+/** First argument that is neither an option nor the value of an option that takes a separate value. */
+function findSubcommand(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (VALUE_OPTIONS.has(a)) { i++; continue; }
+    if (!a.startsWith('-')) return a;
+  }
+  return undefined;
+}
+
 /** "<bin> <first non-flag arg> failed (exit <n>): <stderr, or stdout when stderr is empty>". Never prints other arguments. */
 function formatCommandError(bin, args, res) {
-  const sub = (args || []).find((a) => !String(a).startsWith('-'));
+  const sub = findSubcommand(args || []);
   const head = sub === undefined ? bin : `${bin} ${sub}`;
   const text = String((res.stderr || '').trim() ? res.stderr : res.stdout || '').trim();
   return `${head} failed (exit ${res.status}): ${text}`;

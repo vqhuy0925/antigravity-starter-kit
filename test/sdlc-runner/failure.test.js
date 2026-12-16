@@ -107,3 +107,21 @@ test('card events append and read back in order', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('formatCommandError skips -c options and their values', () => {
+  assert.strictEqual(
+    formatCommandError('git', ['-c', 'user.name=X', '-c', 'user.email=Y', 'commit', '-m', 'm'], { status: 1, stdout: '', stderr: 'nothing to commit' }),
+    'git commit failed (exit 1): nothing to commit'
+  );
+});
+
+test('formatCommandError skips -C and its path', () => {
+  assert.strictEqual(
+    formatCommandError('git', ['-C', '/some/path', 'push'], { status: 1, stdout: '', stderr: 'rejected' }),
+    'git push failed (exit 1): rejected'
+  );
+});
+
+test('formatCommandError without a subcommand names only the binary', () => {
+  assert.strictEqual(formatCommandError('git', ['--version'], { status: 2, stdout: '', stderr: 'x' }), 'git failed (exit 2): x');
+});
