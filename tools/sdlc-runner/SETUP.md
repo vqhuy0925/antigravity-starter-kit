@@ -125,7 +125,7 @@ Edit `sdlc-level4.config.json` and update:
 
 `*` in `generatedPaths` and `protectedPaths` matches any characters, slashes included. There is no `**`. Write `*openapi.json`, not `**/openapi.json`.
 
-Every command the runner starts as a gate (`checkCommand`, `e2eCommand`, `setupCommand`) gets these environment variables: `CI=1`, `SDLC_CARD` (the card number), `SDLC_STORY_SLUG` and `SDLC_EVIDENCE_DIR` (where the story's screenshots go). The deploy and rollback commands get `SDLC_CHANGED_REPOS`, and `{changedRepos}` in the command text is replaced by the same list: the repositories whose pull request for this story is merged.
+The story's `checkCommand` and `e2eCommand` gates get these environment variables (`setupCommand` and the check of the base branch do not get them): `CI=1`, `SDLC_CARD` (the card number), `SDLC_STORY_SLUG` and `SDLC_EVIDENCE_DIR` (where the story's screenshots go). The deploy and rollback commands get `SDLC_CHANGED_REPOS`, and `{changedRepos}` in the command text is replaced by the same list: the repositories whose pull request for this story is merged.
 
 Update `roles.json` with your `PO`, `Dev`, `QE`, and `Govern` usernames, and review `plan-policy.json` (which escalates `*customer*`, `*medical*`, `*changeLog*`, `*jwt*`, and `quasar.config.ts` by default).
 
