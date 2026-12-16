@@ -85,8 +85,14 @@ function restoreChanges(gh, wt, paths) {
 /** Commit only the named paths as AI Agent. Returns the short sha, or null when nothing was staged. */
 function commitPaths({ gh, wt, paths, message, model, harnessVersion, runBy, cli }) {
   if (!paths || paths.length === 0) return null;
+  // Unstages anything staged before, so the commit holds only the named paths.
   gh.git(['reset', '-q'], wt.wtPath);
-  gh.git(['--literal-pathspecs', 'add', '-A', '--', ...paths], wt.wtPath);
+  // A path neither on disk nor tracked (an untracked file deleted again) would make add fail.
+  const known = paths.filter(
+    (p) => fs.existsSync(path.resolve(wt.wtPath, p)) || gh.git(['--literal-pathspecs', 'ls-files', '--', p], wt.wtPath)
+  );
+  if (known.length === 0) return null;
+  gh.git(['--literal-pathspecs', 'add', '-A', '--', ...known], wt.wtPath);
   const staged = gh.git(['diff', '--cached', '--name-only'], wt.wtPath);
   if (!staged) return null;
   commitWithAiIdentity({ ghClient: gh, worktreePath: wt.wtPath, message, model, harnessVersion, runBy, cli });

@@ -123,3 +123,32 @@ test('isTestFile matches the test patterns of the build-plan stage', () => {
   assert.strictEqual(isTestFile('e2e/a.ts'), true);
   assert.strictEqual(isTestFile('src/a.js'), false);
 });
+
+test('commitPaths skips a path that is neither tracked nor on disk', () => {
+  const { wt, gh, write, repoPath } = setup();
+  write('a.txt', 'a\n');
+  const sha = commitPaths({ gh, wt, paths: ['gone.txt', 'a.txt'], ...commitOpts });
+  assert.match(sha, /^[0-9a-f]{7,}$/);
+  const files = git(['show', '--name-only', '--format=', 'HEAD'], repoPath).trim().split(/\r?\n/);
+  assert.deepStrictEqual(files, ['a.txt']);
+});
+
+test('commitPaths with only a missing path returns null and makes no commit', () => {
+  const { wt, gh, repoPath } = setup();
+  const before = git(['rev-parse', 'HEAD'], repoPath);
+  assert.strictEqual(commitPaths({ gh, wt, paths: ['gone.txt'], ...commitOpts }), null);
+  assert.strictEqual(git(['rev-parse', 'HEAD'], repoPath), before);
+});
+
+test('an untracked file deleted after the snapshot does not break commitPaths', () => {
+  const { wt, gh, write, repoPath } = setup();
+  write('tmp.txt', 't\n');
+  const snap = takeSnapshot(gh, [wt]);
+  fs.rmSync(path.join(repoPath, 'tmp.txt'));
+  write('new.txt', 'n\n');
+  const changed = changedSince(gh, [wt], snap);
+  assert.ok(changed.default.includes('tmp.txt'));
+  assert.ok(commitPaths({ gh, wt, paths: changed.default, ...commitOpts }));
+  const files = git(['show', '--name-only', '--format=', 'HEAD'], repoPath).trim().split(/\r?\n/);
+  assert.deepStrictEqual(files, ['new.txt']);
+});
