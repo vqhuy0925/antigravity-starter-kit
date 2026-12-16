@@ -1141,6 +1141,80 @@ test('release: a Trello error after the rollback ran says so and invites nothing
   assert.doesNotMatch(posted[0], /run the release again|remove the .* label/i);
 });
 
+const APPROVED = ['release-ready', 'release:approved'];
+const setCardLabels = (t, names) => {
+  t.card.labels = names.map((name) => ({ name }));
+};
+
+test('release: a card whose released label failed is not deployed again', async () => {
+  const t = makeDeployStory();
+  t.trello.failNext('addLabelToCard', new Error('Trello 500'));
+  const first = await runDeployStage(t.args);
+  assert.strictEqual(first.status, 'released', JSON.stringify(first));
+  assert.strictEqual(comments(t).length, 1, 'the comment posted');
+  const pending = t.state.getPendingReports().find((r) => r.cardId === t.card.id);
+  assert.ok(pending, 'a pending report keeps the label');
+  assert.deepStrictEqual(pending.labels, ['released']);
+  assert.ok(!pending.comment, 'the posted comment is not posted twice');
+
+  const second = await runDeployStage(t.args);
+  assert.deepStrictEqual(second, { status: 'released', alreadyReleased: true });
+  assert.strictEqual(deploys(t).length, 1);
+  assert.strictEqual(labels(t).filter((l) => l === 'released').length, 2, 'the second call adds the label');
+  assert.strictEqual(t.trello.calls.filter((c) => c[0] === 'moveCardToList').length, 1);
+  assert.strictEqual(comments(t).length, 1);
+  assert.ok(!t.commands.some((c) => c.command !== 'deploy.sh '), 'no preflight or rollback on the second call');
+});
+
+test('release: a card that carries the released label is not deployed', async () => {
+  const t = makeDeployStory({ cardLabels: [...APPROVED, 'released'] });
+  const result = await runDeployStage(t.args);
+  assert.notStrictEqual(result.status, 'failed');
+  assert.deepStrictEqual(t.commands, []);
+  assert.ok(!t.trello.calls.some((c) => c[0] === 'claimCard'));
+});
+
+test('release: after a rollback whose labels failed, a second call deploys and rolls back nothing', async () => {
+  const t = makeDeployStory({ project: { healthTimeoutSeconds: 0 }, health: async () => ({ ok: false, status: 503 }) });
+  t.trello.failNext('addLabelToCard', new Error('Trello 500'));
+  const first = await runDeployStage(t.args);
+  assert.strictEqual(first.status, 'rolled-back', JSON.stringify(first));
+  const second = await runDeployStage(t.args);
+  assert.deepStrictEqual(second, { status: 'rolled-back', alreadyRolledBack: true });
+  assert.strictEqual(deploys(t).length, 1);
+  assert.strictEqual(t.commands.filter((c) => c.command === 'rollback.sh').length, 1);
+  const added = labels(t);
+  assert.strictEqual(added.filter((l) => l === 'ai-release-failed').length, 1, 'set on the second call');
+  assert.strictEqual(added.filter((l) => l === 'release-failed').length, 2, 'failed once, set on the second call');
+});
+
+test('release: after a rollback, removing the failure label releases again on purpose', async () => {
+  let probes = 0;
+  const t = makeDeployStory({ project: { healthTimeoutSeconds: 0 }, health: async () => ({ ok: ++probes > 1, status: 503 }) });
+  const first = await runDeployStage(t.args);
+  assert.strictEqual(first.status, 'rolled-back', JSON.stringify(first));
+
+  setCardLabels(t, [...APPROVED, 'release-failed', 'ai-release-failed']);
+  const blocked = await runDeployStage(t.args);
+  assert.strictEqual(blocked.status, 'skipped');
+  assert.strictEqual(deploys(t).length, 1);
+
+  setCardLabels(t, APPROVED);
+  const again = await runDeployStage(t.args);
+  assert.strictEqual(again.status, 'released', JSON.stringify(again));
+  assert.strictEqual(deploys(t).length, 2);
+});
+
+test('release: dryRun writes no release record', async () => {
+  const t = makeDeployStory({ dryRun: true });
+  await runDeployStage(t.args);
+  assert.ok(!fs.existsSync(t.config.releaseRoot));
+  t.args.dryRun = false;
+  const real = await runDeployStage(t.args);
+  assert.strictEqual(real.status, 'released', JSON.stringify(real));
+  assert.strictEqual(deploys(t).length, 1);
+});
+
 test('release: dryRun deploys nothing and writes nothing', async () => {
   const t = makeDeployStory({ dryRun: true });
   const before = git(['rev-parse', 'HEAD'], t.fixtures.a.repoPath);

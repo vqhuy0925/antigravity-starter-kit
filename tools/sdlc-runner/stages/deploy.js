@@ -31,6 +31,44 @@ function saveReleaseState(config, projectName, state) {
   fs.writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf8');
 }
 
+/**
+ * What the runner did for one card, kept on disk so that no Trello error can make it deploy twice:
+ * { outcome: 'deployed' | 'released' | 'rolled-back', at, bookkept?, failureLabelSeen? }.
+ * 'deployed': `deployCommand` was green, the health result is not recorded yet.
+ */
+function getCardReleasePath(config, projectName, cardId) {
+  return path.join(config.releaseRoot, projectName, 'cards', `${String(cardId).replace(/[^A-Za-z0-9._-]+/g, '-')}.json`);
+}
+
+/** The card's record, or null when there is none. An unreadable record throws: it is never taken as "none". */
+function readCardRelease(config, projectName, cardId) {
+  if (!config.releaseRoot) return null;
+  let raw;
+  try {
+    raw = fs.readFileSync(getCardReleasePath(config, projectName, cardId), 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  return JSON.parse(raw);
+}
+
+function writeCardRelease(config, projectName, cardId, record) {
+  if (!config.releaseRoot) return;
+  const filePath = getCardReleasePath(config, projectName, cardId);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify({ cardId, ...record }, null, 2), 'utf8');
+}
+
+/** Update the record; a write that fails is not a reason to fail a release that already ran. */
+function noteCardRelease(config, projectName, cardId, record) {
+  try {
+    writeCardRelease(config, projectName, cardId, record);
+  } catch (_) {
+    // The labels remain the second guard.
+  }
+}
+
 /** The clone `deployCommand` and `rollbackCommand` run in: the `deployRepo` clone, or `repoPath`. */
 function getDeployCwd(proj) {
   return proj.deployRepo && proj.repos && proj.repos[proj.deployRepo]
@@ -205,18 +243,22 @@ function bringClonesToBase(gh, proj) {
 }
 
 /**
- * After the deploy (or the rollback) ran, a Trello error must never read as a release to run again:
- * post `comment` alone, or keep it with `labels` as a pending report when Trello cannot be reached.
+ * After the deploy (or the rollback) ran, a Trello error must never read as a release to run again.
+ * `labels` always go to a pending report (the poll pre-pass sets them); `comment` is posted now, and
+ * only kept in the pending report when it could not be posted, so it is never posted twice.
  */
 async function reportCardUpdateFailure({ card, trello, state, labels, comment }) {
+  let posted = false;
   try {
     await trello.addComment(card.id, comment);
+    posted = true;
   } catch (_) {
-    try {
-      state.addPendingReport(card.id, { labels, comment });
-    } catch (__) {
-      // Nowhere left to record it; the result still says the card update failed.
-    }
+    // Kept below.
+  }
+  try {
+    state.addPendingReport(card.id, { labels, comment: posted ? null : comment });
+  } catch (_) {
+    // Nowhere left to record it; the result still says the card update failed.
   }
 }
 
@@ -237,6 +279,8 @@ async function rollBack({ card, config, trello, state, telegram, proj, exec, dep
     const rbRes = await exec(command, getDeployCwd(proj), timeoutMs, deployEnv, logPathFor(config, card, 'rollback'));
     rollbackNote = rbRes.ok ? 'Auto-rollback succeeded.' : `Auto-rollback failed (exit ${rbRes.exitCode}).`;
   }
+  const rolledBackAt = new Date().toISOString();
+  noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome: 'rolled-back', at: rolledBackAt, failureLabelSeen: false });
   const what = kind === 'health' ? 'Health check failures' : 'Deploy failure';
   const incidentList = config.trello.lists.backlog || config.trello.lists.operate;
   const incidentName = `Incident: Staging release #${card.idShort} ${kind === 'health' ? 'failed health checks' : 'failed to deploy'}`;
@@ -244,6 +288,7 @@ async function rollBack({ card, config, trello, state, telegram, proj, exec, dep
   try {
     await trello.addLabelToCard(card.id, 'release-failed', 'red');
     await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
+    noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome: 'rolled-back', at: rolledBackAt, failureLabelSeen: true });
     incidentCard = await trello.createCard({
       listName: incidentList,
       name: incidentName,
@@ -345,6 +390,7 @@ async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, d
   }
 
   // loadConfig fills this in; a project object built by hand may lack it.
+  noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome: 'deployed', at: new Date().toISOString() });
   const timeoutSeconds = proj.healthTimeoutSeconds == null ? 180 : Number(proj.healthTimeoutSeconds);
   const healthFailures = await probeHealthChecks(proj.healthChecks || [], fetchImpl, { timeoutSeconds, sleep });
   if (healthFailures.length > 0) {
@@ -352,14 +398,17 @@ async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, d
   }
 
   // The release went out and is healthy: from here on a failure is only bookkeeping.
+  const releasedAt = new Date().toISOString();
+  noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome: 'released', at: releasedAt, bookkept: false });
   try {
     saveReleaseState(config, proj.name, {
       cardId: card.id,
       idShort: card.idShort,
-      releasedAt: new Date().toISOString(),
+      releasedAt,
     });
     await trello.addLabelToCard(card.id, 'released', 'green');
     await trello.moveCardToList(card.id, config.trello.lists.staging);
+    noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome: 'released', at: releasedAt, bookkept: true });
     await trello.addComment(card.id, `**AI Agent — Deployed to Staging (#${card.idShort})**\n\nAll health checks passed.`);
   } catch (err) {
     const cardUpdateFailed = errorText(err);
@@ -381,6 +430,73 @@ async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, d
     await telegram.sendMessage(`🚀 [#${card.idShort}] Deployed ${proj.name} to Staging — all health checks passed.`).catch(() => {});
   }
   return { status: 'released' };
+}
+
+/**
+ * A card this runner deployed before is never deployed again by accident (fix round 2):
+ * - released (record or label): finish the label and the move that are missing, nothing else;
+ * - rolled back: while `ai-release-failed` was never on the card, set the failure labels and stop. Once the
+ *   label was on the card (seen set, or seen now), only a person removing it releases the card again,
+ *   which is how a release is approved again today (`claimCard` refuses a card with `ai-release-failed`);
+ * - deployed with no recorded health result (the runner stopped mid-check): never again without a person.
+ * Returns the result, or null when the release may run.
+ */
+async function finishEarlierRelease({ card, labels, config, trello, state, proj, dryRun }) {
+  const record = readCardRelease(config, proj.name, card.id);
+  const outcome = record ? record.outcome : null;
+  const hasReleased = labels.includes('released');
+
+  if (hasReleased || outcome === 'released') {
+    const missingLabel = !hasReleased;
+    const missingMove = outcome === 'released' && record.bookkept === false;
+    if (dryRun || (!missingLabel && !missingMove)) return { status: 'skipped', reason: 'already released' };
+    try {
+      if (missingLabel) await trello.addLabelToCard(card.id, 'released', 'green');
+      if (missingMove) await trello.moveCardToList(card.id, config.trello.lists.staging);
+      if (outcome === 'released') noteCardRelease(config, proj.name, card.id, { ...record, bookkept: true });
+    } catch (err) {
+      try {
+        state.addPendingReport(card.id, { labels: ['released'], comment: null });
+      } catch (_) {
+        // The record still stops a second deploy.
+      }
+      return { status: 'released', alreadyReleased: true, cardUpdateFailed: errorText(err) };
+    }
+    return { status: 'released', alreadyReleased: true };
+  }
+
+  if (outcome === 'rolled-back') {
+    if (labels.includes('ai-release-failed')) {
+      if (!record.failureLabelSeen && !dryRun) noteCardRelease(config, proj.name, card.id, { ...record, failureLabelSeen: true });
+      return { status: 'skipped', reason: 'rolled back; a person removes ai-release-failed to release again' };
+    }
+    if (!record.failureLabelSeen) {
+      // The failure labels never reached the card: no person has approved again.
+      if (dryRun) return { status: 'skipped', reason: 'rolled back; the failure labels are not on the card yet' };
+      try {
+        await trello.addLabelToCard(card.id, 'release-failed', 'red');
+        await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
+        noteCardRelease(config, proj.name, card.id, { ...record, failureLabelSeen: true });
+      } catch (err) {
+        try {
+          state.addPendingReport(card.id, { labels: ['release-failed', 'ai-release-failed'], comment: null });
+        } catch (_) {
+          // The record still stops a second deploy.
+        }
+        return { status: 'rolled-back', alreadyRolledBack: true, cardUpdateFailed: errorText(err) };
+      }
+      return { status: 'rolled-back', alreadyRolledBack: true };
+    }
+    return null;
+  }
+
+  if (outcome === 'deployed') {
+    return {
+      status: 'skipped',
+      reason: 'deployed before with no recorded health result; check staging, then set released, or the failure labels and remove them to release again',
+    };
+  }
+  return null;
 }
 
 /**
@@ -451,6 +567,15 @@ async function runDeployStage({
   if (!labels.includes('release:approved')) {
     return { status: 'waiting', reason: 'waiting for release:approved label' };
   }
+
+  let earlier;
+  try {
+    earlier = await finishEarlierRelease({ card, labels, config, trello, state: runnerState, proj, dryRun });
+  } catch (err) {
+    // An unreadable record is never read as "not deployed yet".
+    return { status: 'failed', failureClass: 'harness', error: `release record unreadable: ${errorText(err)}` };
+  }
+  if (earlier) return earlier;
 
   return releaseApproved({
     card, config, trello, gh, telegram, fetchImpl, dryRun, proj, sleep,
