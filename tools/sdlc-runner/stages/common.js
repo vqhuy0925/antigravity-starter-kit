@@ -246,12 +246,15 @@ function removeProjectWorktrees({ gh, proj, worktreePath }) {
   }
 }
 
-/** Verify worktree rails across all repos in a stage workspace. */
-function verifyProjectRails({ gh, proj, worktrees, stage, storySlug }) {
+/**
+ * Verify worktree rails across all repos in a stage workspace.
+ * When changedByRepo is given, judge those files instead of everything dirty in the tree.
+ */
+function verifyProjectRails({ gh, proj, worktrees, stage, storySlug, changedByRepo: given }) {
   const violations = [];
   const changedByRepo = {};
   for (const wt of worktrees) {
-    const changed = gh.getChangedFiles(wt.wtPath);
+    const changed = given ? given[wt.key] || [] : gh.getChangedFiles(wt.wtPath);
     changedByRepo[wt.key] = changed;
     if (changed.length === 0) continue;
 

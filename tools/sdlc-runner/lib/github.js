@@ -74,22 +74,26 @@ class GitHubClient {
     this.git(['push', '-u', 'origin', branchName], worktreePath);
   }
 
-  /** Return changed files relative to worktree root (staged + unstaged + individual untracked files). */
+  /**
+   * Return changed files relative to worktree root (staged + unstaged + individual untracked files).
+   * Uses NUL-separated output, so paths come back as they are on disk (no quotes, no octal escapes).
+   */
   getChangedFiles(worktreePath) {
-    const res = this.execFn(this.gitBin, ['status', '--porcelain', '-uall'], { cwd: worktreePath });
+    const args = ['status', '--porcelain=v1', '-z', '-uall'];
+    const res = this.execFn(this.gitBin, args, { cwd: worktreePath });
     if (res.status !== 0) {
-      throw new Error(formatCommandError(this.gitBin, ['status', '--porcelain', '-uall'], res));
+      throw new Error(formatCommandError(this.gitBin, args, res));
     }
-    const raw = (res.stdout || '').replace(/\r?\n$/, '');
-    if (!raw) return [];
-    return raw
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const entry = line.slice(3).trim();
-        const renamed = entry.includes(' -> ') ? entry.split(' -> ').pop() : entry;
-        return renamed.replace(/^"(.*)"$/, '$1');
-      });
+    const entries = (res.stdout || '').split('\0');
+    const files = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      files.push(entry.slice(3));
+      // For a rename or copy the next entry is the old name: skip it.
+      if (entry[0] === 'R' || entry[0] === 'C' || entry[1] === 'R' || entry[1] === 'C') i++;
+    }
+    return files;
   }
 
   /** Create a PR if none exists for branchName, or return existing PR URL. */

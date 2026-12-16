@@ -19,9 +19,7 @@ const { runOperateProbes, probeLogChecks } = require('../../tools/sdlc-runner/st
 const { slugifyTitle, getWorkspaceDocsDir, verifyProjectRails, bridgeWorkspaceContext, isUiFile, collectEvidenceScreenshots } = require('../../tools/sdlc-runner/stages/common');
 const { pollOnce } = require('../../tools/sdlc-runner/cli');
 
-function makeTempDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-runner-test-'));
-}
+const { makeTempDir } = require('./fakes');
 
 test('loadConfig defaults to agy CLI and resolves project paths, backlog list, and telegram settings', () => {
   const dir = makeTempDir();
@@ -560,7 +558,7 @@ test('GitHubClient.getChangedFiles preserves leading status space on modified fi
   const gh = new GitHubClient({
     execFn: () => ({
       status: 0,
-      stdout: ' M docs/stories/42-export-report/intent.md\n?? docs/stories/42-export-report/spec.md\nR  old.md -> docs/stories/42-export-report/new.md\n',
+      stdout: [' M docs/stories/42-export-report/intent.md', '?? docs/stories/42-export-report/spec.md', 'R  docs/stories/42-export-report/new.md', 'old.md', ''].join('\0'),
       stderr: '',
     }),
   });

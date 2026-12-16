@@ -17,6 +17,22 @@ function matchesAny(filePath, patterns) {
   return patterns.some((p) => globToRegex(p).test(norm));
 }
 
+const TEST_FILE_PATTERNS = [
+  '*.test.*',
+  '*.spec.*',
+  '*Test.java',
+  '*Tests.java',
+  'test/*',
+  'tests/*',
+  'src/test/*',
+  '*/src/test/*',
+  'e2e/*',
+];
+
+function isTestFile(filePath) {
+  return matchesAny(filePath, TEST_FILE_PATTERNS);
+}
+
 /**
  * Check whether a modified path is permitted for a given SDLC stage.
  */
@@ -34,16 +50,8 @@ function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', stor
     case 'build-plan':
       return (
         norm.startsWith(storyPrefix) ||
+        isTestFile(norm) ||
         matchesAny(norm, [
-          '*.test.*',
-          '*.spec.*',
-          '*Test.java',
-          '*Tests.java',
-          'test/*',
-          'tests/*',
-          'src/test/*',
-          '*/src/test/*',
-          'e2e/*',
           'package.json',
           'package-lock.json',
           'build.gradle',
@@ -97,14 +105,10 @@ function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, story
 }
 
 /**
- * Commit staged changes as AI Agent with mandatory Level 4 trailers.
- * Always excludes `.define/` temporary runner files from git history.
+ * Commit what is already staged, as AI Agent, with the Level 4 trailers.
+ * Identity comes from git config when set, else AI Agent <ai-agent@noreply.local>.
  */
-function commitAsAiAgent({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli = 'agy' }) {
-  ghClient.git(['add', '-A', '--', '.', ':!.define'], worktreePath);
-  const staged = ghClient.git(['diff', '--cached', '--name-only'], worktreePath);
-  if (!staged) return false;
-
+function commitWithAiIdentity({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli = 'agy' }) {
   const toolLabel = cli === 'gemini' ? 'Gemini CLI' : 'Antigravity CLI (agy)';
   const fullMessage = [
     message,
@@ -131,6 +135,18 @@ function commitAsAiAgent({ ghClient, worktreePath, message, model, harnessVersio
     ['-c', `user.name=${authorName}`, '-c', `user.email=${authorEmail}`, 'commit', '-m', fullMessage],
     worktreePath
   );
+}
+
+/**
+ * Commit staged changes as AI Agent with mandatory Level 4 trailers.
+ * Always excludes `.define/` temporary runner files from git history.
+ */
+function commitAsAiAgent({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli = 'agy' }) {
+  ghClient.git(['add', '-A', '--', '.', ':!.define'], worktreePath);
+  const staged = ghClient.git(['diff', '--cached', '--name-only'], worktreePath);
+  if (!staged) return false;
+
+  commitWithAiIdentity({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli });
   return true;
 }
 
@@ -140,4 +156,6 @@ module.exports = {
   isPathAllowedForStage,
   verifyWorktreeRails,
   commitAsAiAgent,
+  commitWithAiIdentity,
+  isTestFile,
 };
