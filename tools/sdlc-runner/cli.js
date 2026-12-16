@@ -16,6 +16,7 @@ const { runVerifyStage } = require('./stages/verify');
 const { runDeployStage } = require('./stages/deploy');
 const { runOperateStage, runOperateProbes } = require('./stages/operate');
 const { runLearnStage } = require('./stages/learn');
+const { checkRequires, collectPreflight } = require('./lib/preflight');
 
 function parseArgs(argv) {
   const args = argv.slice(2);
@@ -187,7 +188,7 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
   return summary;
 }
 
-async function runDoctor(config) {
+async function runDoctor(config, { runCmd } = {}) {
   const cliName = config.cli || 'agy';
   const cliBin = config.cliBin || (cliName === 'gemini' ? config.geminiBin : config.agyBin) || cliName;
   const checks = [
@@ -227,6 +228,24 @@ async function runDoctor(config) {
       const exists = proj.repoPath && fs.existsSync(proj.repoPath);
       if (!exists) allOk = false;
       console.log(`${exists ? '✅' : '❌'} project[${name}]: ${proj.repoPath}`);
+    }
+  }
+
+  const requiresFailed = new Map(checkRequires(config.requires).map((f) => [f.name, f.detail]));
+  for (const key of Object.keys(config.requires || {})) {
+    const name = `requires.${key}`;
+    const bad = requiresFailed.has(name);
+    if (bad) allOk = false;
+    console.log(`${bad ? '❌' : '✅'} ${name}: ${bad ? requiresFailed.get(name) : config.requires[key]}`);
+  }
+
+  for (const [name, proj] of Object.entries(config.projects)) {
+    for (const set of ['repo', 'deploy']) {
+      const entries = (await collectPreflight({ config: { requires: {} }, proj, set, runCmd }));
+      for (const e of entries) {
+        if (!e.ok) allOk = false;
+        console.log(`${e.ok ? '✅' : '❌'} ${set === 'deploy' ? 'deployPreflight' : 'preflight'}[${name}] ${e.name}${e.ok ? '' : `: ${e.detail.split(/\r?\n/)[0]}`}`);
+      }
     }
   }
   return allOk;
