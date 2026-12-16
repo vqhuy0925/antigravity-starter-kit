@@ -16,7 +16,11 @@ const { runVerifyStage } = require('./stages/verify');
 const { runDeployStage } = require('./stages/deploy');
 const { runOperateStage, runOperateProbes } = require('./stages/operate');
 const { runLearnStage } = require('./stages/learn');
-const { checkRequires, collectPreflight } = require('./lib/preflight');
+const { checkRequires, collectPreflight, runPreflight } = require('./lib/preflight');
+const { RunnerState, releaseStaleClaims } = require('./lib/claims');
+const { getBaseResult } = require('./lib/base-check');
+const { appendCardEvent } = require('./lib/events');
+const { getProjectRepos } = require('./stages/common');
 
 function parseArgs(argv) {
   const args = argv.slice(2);
@@ -70,6 +74,7 @@ function createDeps(config) {
       allowedUserIds: tgCfg.allowedUserIds || [],
       statePath: tgCfg.statePath || null,
     }),
+    state: new RunnerState({ logDir: config.logDir }),
   };
 }
 
@@ -77,15 +82,200 @@ function hasLabel(card, name) {
   return (card.labels || []).some((l) => l.name === name);
 }
 
+const BLOCKED_PREFIX = 'ai-blocked:';
+const BLOCKED_LABELS = ['ai-blocked:env', 'ai-blocked:base-red'];
+
+function isBlocked(card) {
+  return (card.labels || []).some((l) => String(l.name || '').startsWith(BLOCKED_PREFIX));
+}
+
+function errorText(err) {
+  return err && err.message ? err.message : String(err);
+}
+
+/** Keep the cards of this poll in step with a label the pre-pass changed on Trello. */
+function dropLocalLabel(card, name) {
+  card.labels = (card.labels || []).filter((l) => l.name !== name);
+}
+
+function addLocalLabel(card, name) {
+  if (!hasLabel(card, name)) card.labels = [...(card.labels || []), { name }];
+}
+
+function labelColor(name) {
+  if (name.startsWith(BLOCKED_PREFIX)) return 'orange';
+  if (name === 'released') return 'green';
+  return 'red';
+}
+
 /**
- * Execute one full Level 4 poll cycle across Telegram replies, Operate probes, and Trello stage lists.
- * Supports both classic 9-column boards and compact Kanban boards (e.g. To Do -> Doing -> Ready to Test).
+ * The preflight sets that blocked a card: the release phase and the preparation of Deploy use
+ * `deployPreflight`, every other stage `preflight`. Without a record (the state file was lost), both.
  */
-async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = false }) {
+function preflightSets(record) {
+  if (!record) return ['repo', 'deploy'];
+  return record.stage === 'deploy' || record.stage === 'release' ? ['deploy'] : ['repo'];
+}
+
+async function environmentGreen({ config, proj, record, runCmd }) {
+  for (const set of preflightSets(record)) {
+    const res = await runPreflight({ config, proj, set, runCmd });
+    if (!res.ok) return false;
+  }
+  return true;
+}
+
+/**
+ * The base check of each repository the record names (every repository of the project without one),
+ * with the command Build and Verify blamed the base for. Resolves to the green commits, or null while
+ * one is red. A base that cannot be measured throws.
+ */
+async function baseGreen({ config, gh, proj, record, runCmd }) {
+  const repos = getProjectRepos(proj);
+  const keys = record && record.repos && record.repos.length > 0 ? record.repos : repos.map((r) => r.key);
+  const greens = [];
+  for (const key of new Set(keys)) {
+    const repo = repos.find((r) => r.key === key) || repos[0];
+    const base = await getBaseResult({ gh, repo, command: repo.checkCommand, config, runCmd });
+    if (!base.ok) return null;
+    greens.push({ key: repo.key, sha: base.sha });
+  }
+  return greens;
+}
+
+/** A comment on the open defect card of the project's red base; a person decides whether to close it. */
+async function noteBaseGreen({ trello, config, proj, greens, cardsByList }) {
+  const projectLabel = `project:${proj.name}`;
+  const defect = (cardsByList.get(config.trello.lists.backlog) || []).find(
+    (c) => hasLabel(c, 'defect') && hasLabel(c, 'base-red') && hasLabel(c, projectLabel)
+  );
+  if (!defect) return;
+  const where = greens.map((g) => `${g.key} at ${g.sha.slice(0, 7)}`).join(', ');
+  await trello.addComment(
+    defect.id,
+    `**AI Agent — Base branch green again (${proj.name})**\n\nThe base branch is green again: ${where}. The cards it blocked go on by themselves. A person decides whether this card is closed.`
+  );
+}
+
+/**
+ * Start of each poll (spec 3.4, 4.1, 5.2): post the failure reports Trello did not take, release stale
+ * claims, and unblock the cards whose environment or base branch is green again. Errors stay with their
+ * card. dryRun writes nothing to Trello, the state file or the event log, and reports what it would do.
+ * Resolves to { summary, skip }: the cards with a pending report are skipped by this poll's queue.
+ */
+async function prePass({ config, trello, gh, state, runCmd, dryRun, cardsByList }) {
+  const summary = [];
+  const skip = new Set();
+  const byId = new Map();
+  for (const cards of cardsByList.values()) {
+    for (const card of cards) if (!byId.has(card.id)) byId.set(card.id, card);
+  }
+  const cards = [...byId.values()];
+  const note = (action, card, extra = {}) => summary.push({
+    stage: 'pre-pass', action, card: card.idShort === undefined ? card.id : card.idShort, ...extra, ...(dryRun ? { dryRun: true } : {}),
+  });
+
+  // 1. Failure reports Trello would not take: the stage is not run again before its report is on the card.
+  for (const report of state.getPendingReports()) {
+    const card = byId.get(report.cardId) || { id: report.cardId, labels: [] };
+    skip.add(report.cardId);
+    try {
+      if (!dryRun) {
+        for (const label of report.labels || []) {
+          await trello.addLabelToCard(report.cardId, label, labelColor(label));
+          addLocalLabel(card, label);
+        }
+        if (report.comment) await trello.addComment(report.cardId, report.comment);
+        state.clearPendingReport(report.cardId);
+      }
+      note('report-posted', card);
+    } catch (err) {
+      note('error', card, { error: errorText(err) });
+    }
+  }
+
+  // 2. Working labels of a runner that is gone.
+  for (const card of cards) {
+    try {
+      const released = await releaseStaleClaims({ trello, cards: [card], state, lockMinutes: config.lockMinutes || 60, dryRun });
+      for (const { stage } of released) {
+        if (!dryRun) {
+          dropLocalLabel(card, `ai-working:${stage}`);
+          try {
+            appendCardEvent(config.logDir, card.idShort, { stage: 'pre-pass', name: 'claim-released', result: stage });
+          } catch (_) {
+            // The event log is a record, never a reason to stop the poll.
+          }
+        }
+        note('claim-released', card, { claim: stage });
+      }
+    } catch (err) {
+      note('error', card, { error: errorText(err) });
+    }
+  }
+
+  // 3 and 4. Blocked cards whose reason cleared.
+  for (const card of cards) {
+    if (skip.has(card.id)) continue;
+    const label = BLOCKED_LABELS.find((name) => hasLabel(card, name));
+    if (!label) continue;
+    try {
+      const proj = getProjectConfig(config, getCardProject(card, config.defaultProject));
+      const stored = state.getBlocked(card.id);
+      const record = stored && stored.label === label ? stored : null;
+      let greens = null;
+      if (label === 'ai-blocked:env') {
+        if (!(await environmentGreen({ config, proj, record, runCmd }))) continue;
+      } else {
+        greens = await baseGreen({ config, gh, proj, record, runCmd });
+        if (!greens) continue;
+      }
+      if (!dryRun) {
+        if ((await trello.removeLabelFromCard(card.id, label)) === false) {
+          throw new Error(`could not remove the label ${label}`);
+        }
+        state.clearBlocked(card.id);
+        dropLocalLabel(card, label);
+      }
+      note('unblocked', card, { label });
+      if (greens && !dryRun) {
+        try {
+          await noteBaseGreen({ trello, config, proj, greens, cardsByList });
+        } catch (err) {
+          note('error', card, { error: `the defect card was not told: ${errorText(err)}` });
+        }
+      }
+    } catch (err) {
+      note('error', card, { error: errorText(err) });
+    }
+  }
+  return { summary, skip };
+}
+
+/**
+ * Execute one full Level 4 poll cycle: the pre-pass, Telegram replies, Operate probes, and Trello stage lists.
+ * Supports both classic 9-column boards and compact Kanban boards (e.g. To Do -> Doing -> Ready to Test).
+ * `state` defaults to the runner state under `config.logDir`; without either there is no pre-pass.
+ */
+async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = false, state = null, runCmd = undefined }) {
   const lists = config.trello.lists;
   const summary = [];
   let processed = 0;
   const limit = config.maxIssuesPerRun;
+  const runnerState = state || (config.logDir ? new RunnerState({ logDir: config.logDir }) : null);
+
+  // The cards of every configured list, fetched once; the queue below reuses them.
+  const listCache = new Map();
+  for (const name of new Set(Object.values(lists).filter(Boolean))) {
+    listCache.set(name, (await trello.getCardsInList(name)) || []);
+  }
+
+  let skip = new Set();
+  if (runnerState) {
+    const pre = await prePass({ config, trello, gh, state: runnerState, runCmd, dryRun, cardsByList: listCache });
+    summary.push(...pre.summary);
+    skip = pre.skip;
+  }
 
   // 0. Sync incoming human replies from Telegram group to Trello first
   if (telegram && typeof telegram.syncReplies === 'function' && telegram.isConfigured()) {
@@ -158,26 +348,23 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
     ...(config.learnEnabled ? [{ list: lists.done, fn: runLearnStage, stage: 'learn' }] : []),
   ];
 
-  // Cache list fetches within a single poll cycle (especially helpful when multiple stages share "Doing")
-  const listCache = new Map();
   const seenCardIds = new Set();
+  const stageDeps = { config, trello, gh, gemini, telegram, dryRun, state: runnerState, ...(runCmd ? { runCmd } : {}) };
 
   for (const item of queue) {
     if (processed >= limit) break;
     if (!item.list) continue;
-    let cards = listCache.get(item.list);
-    if (!cards) {
-      cards = await trello.getCardsInList(item.list);
-      listCache.set(item.list, cards || []);
-    }
-    for (const card of cards || []) {
+    const cards = listCache.get(item.list) || [];
+    for (const card of cards) {
       if (processed >= limit) break;
       if (seenCardIds.has(card.id)) continue;
+      // A blocked card waits for the pre-pass; a card whose failure report is pending waits for it to be posted.
+      if (isBlocked(card) || skip.has(card.id)) continue;
       if (config.requireProjectLabel && !hasCardProjectLabel(card)) continue;
       if (item.filter && !item.filter(card)) continue;
 
       seenCardIds.add(card.id);
-      const res = await item.fn({ card, config, trello, gh, gemini, telegram, dryRun });
+      const res = await item.fn({ card, ...stageDeps });
       if (res && res.status !== 'waiting' && res.status !== 'skipped') {
         processed += 1;
       }
@@ -329,6 +516,7 @@ if (require.main === module) {
 
 module.exports = {
   parseArgs,
+  createDeps,
   pollOnce,
   runDoctor,
 };

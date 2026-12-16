@@ -94,6 +94,13 @@ test('an unparsable or missing state file reads as empty state', () => {
   assert.strictEqual(new RunnerState({ logDir }).getPendingReports().length, 1);
 });
 
+test('a second pending report for a card keeps the newest comment and every label', () => {
+  const s = new RunnerState({ logDir: makeTempDir() });
+  s.addPendingReport('c1', { labels: ['ai-blocked:env'], comment: 'first' });
+  s.addPendingReport('c1', { labels: ['ai-build-failed', 'ai-blocked:env'], comment: 'second' });
+  assert.deepStrictEqual(s.getPendingReports(), [{ cardId: 'c1', labels: ['ai-blocked:env', 'ai-build-failed'], comment: 'second' }]);
+});
+
 test('a write leaves no temp file behind', () => {
   const logDir = makeTempDir();
   new RunnerState({ logDir }).recordClaim('c1', 'build');

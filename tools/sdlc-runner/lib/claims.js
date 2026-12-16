@@ -83,8 +83,13 @@ class RunnerState {
     this._update((d) => { delete d.blocked[cardId]; });
   }
 
+  /** One report per card: a newer one keeps its own comment and the labels of both, so no label is lost. */
   addPendingReport(cardId, { labels, comment }) {
-    this._update((d) => { d.pendingReports[cardId] = { labels, comment }; });
+    this._update((d) => {
+      const older = d.pendingReports[cardId];
+      const all = [...((older && older.labels) || []), ...(labels || [])];
+      d.pendingReports[cardId] = { labels: [...new Set(all)], comment };
+    });
   }
 
   getPendingReports() {

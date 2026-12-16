@@ -1221,3 +1221,173 @@ test('release: without release:approved nothing runs', async () => {
   assert.deepStrictEqual(t.commands, []);
   assert.deepStrictEqual(t.trello.calls, []);
 });
+
+// ---- Operate and Learn ---------------------------------------------------------------------
+
+const { runOperateStage } = require('../../tools/sdlc-runner/stages/operate');
+const { runLearnStage } = require('../../tools/sdlc-runner/stages/learn');
+const { appendCardEvent } = require('../../tools/sdlc-runner/lib/events');
+
+test('operate: changes made during diagnosis are restored', async () => {
+  const t = makeStory();
+  t.card.labels = [{ name: 'defect' }];
+  const agent = fakeAgent([writes({
+    'README.md': 'changed\n',
+    'scratch.txt': 'x\n',
+    '.define/comment.md': '**AI Agent — Diagnosis (#7)**\n\nRoot cause: X.',
+  })]);
+  t.args.gemini = agent;
+  const result = await runOperateStage(t.args);
+  assert.deepStrictEqual(result, { status: 'diagnosed' });
+  assert.ok(!labels(t).includes('ai-operate-failed'));
+  assert.ok(labels(t).includes('ai-diagnosed'));
+  const posted = comments(t);
+  assert.strictEqual(posted.length, 1);
+  assert.ok(posted[0].startsWith('**AI Agent — Diagnosis (#7)**\n\nRoot cause: X.'));
+  assert.match(posted[0], /Restored after diagnosis: .*README\.md/);
+  assert.match(posted[0], /scratch\.txt/);
+  assert.strictEqual(agent.calls[0].stage, 'operate');
+  assert.ok(!git(['ls-remote', '--heads', 'origin'], t.repoPath).includes('operate-7'), 'nothing pushed');
+});
+
+test('operate: a failing agent is reported by the engine with ai-operate-failed', async () => {
+  const t = makeStory();
+  t.card.labels = [{ name: 'incident' }];
+  t.args.gemini = fakeAgent([async () => ({ exitCode: 1, timedOut: false }), async () => ({ exitCode: 1, timedOut: false })]);
+  const result = await runOperateStage(t.args);
+  assert.strictEqual(result.status, 'failed');
+  assert.strictEqual(result.failureClass, 'agent');
+  assert.ok(labels(t).includes('ai-operate-failed'));
+  assert.ok(!labels(t).includes('ai-diagnosed'));
+  assert.match(comments(t)[0], /^\*\*AI Agent — Operate failed \(#7\): agent\*\*/);
+});
+
+test('operate: a recorded decision is handled without an agent or a claim', async () => {
+  const t = makeStory();
+  t.card.labels = [{ name: 'defect' }, { name: 'decision:fix' }];
+  const result = await runOperateStage(t.args);
+  assert.deepStrictEqual(result, { status: 'routed-to-idea' });
+  assert.deepStrictEqual(labels(t), ['ai-decision-recorded', 'idea']);
+  assert.ok(!t.trello.calls.some((c) => c[0] === 'claimCard'));
+  assert.strictEqual(t.agent.calls.length, 0);
+});
+
+/** A Learn run on a harness repository of its own; pull requests are recorded in `t.prs`. */
+function makeLearn() {
+  const t = makeStory();
+  t.harness = makeGitFixture({ files: { 'GEMINI.md': '# Rules\n' } });
+  t.prs = [];
+  t.args.gh.ensurePullRequest = (args) => {
+    t.prs.push(args);
+    return { url: 'https://example.invalid/pr/1', state: 'OPEN' };
+  };
+  t.args.harnessRepo = t.harness.repoPath;
+  return t;
+}
+
+test('learn: receives the card history', async () => {
+  const t = makeLearn();
+  appendCardEvent(t.config.logDir, 7, { stage: 'build', name: 'check', result: 'red' });
+  appendCardEvent(t.config.logDir, 7, { stage: 'build', name: 'outcome', result: 'failed:story-red' });
+  let history = null;
+  t.args.gemini = fakeAgent([async ({ worktreePath }) => {
+    history = JSON.parse(read(worktreePath, '.define/history.json'));
+    return { exitCode: 0, timedOut: false };
+  }]);
+  const result = await runLearnStage(t.args);
+  assert.deepStrictEqual(result, { status: 'learned', change: 'none' });
+  assert.deepStrictEqual(history.slice(0, 2).map((e) => [e.stage, e.name, e.result]), [
+    ['build', 'check', 'red'],
+    ['build', 'outcome', 'failed:story-red'],
+  ]);
+  assert.ok(labels(t).includes('ai-learned'));
+  assert.deepStrictEqual(t.prs, []);
+});
+
+test('learn: a proposed change is committed, pushed and opened as a harness pull request', async () => {
+  const t = makeLearn();
+  t.args.gemini = fakeAgent([writes({
+    'rules/keep-tests.md': '# Keep tests\n',
+    '.define/result.json': '{"change":"proposed","title":"Keep tests"}',
+    '.define/mr.md': 'Why: tests were removed twice.',
+    '.define/comment.md': '**AI Agent — Learn (#7)**\n\nProposed a rule.',
+  })]);
+  const result = await runLearnStage(t.args);
+  assert.deepStrictEqual(result, { status: 'learned', change: 'proposed' });
+  const tree = git(['ls-tree', '-r', '--name-only', 'harness/learn-7'], t.harness.originPath);
+  assert.ok(tree.includes('rules/keep-tests.md'));
+  assert.strictEqual(t.prs.length, 1);
+  assert.strictEqual(t.prs[0].branchName, 'harness/learn-7');
+  assert.strictEqual(t.prs[0].baseBranch, 'main');
+  assert.strictEqual(t.prs[0].title, 'Keep tests');
+  assert.strictEqual(t.prs[0].body, 'Why: tests were removed twice.');
+  assert.deepStrictEqual(t.prs[0].labels, ['harness']);
+  assert.deepStrictEqual(comments(t), ['**AI Agent — Learn (#7)**\n\nProposed a rule.']);
+});
+
+test('learn: a leftover local branch with nothing of its own starts from the current base', async () => {
+  const t = makeLearn();
+  const repo = t.harness.repoPath;
+  git(['branch', 'harness/learn-7'], repo);
+  write(repo, 'fresh.md', 'new on main\n');
+  git(['add', '-A'], repo);
+  git(['commit', '-m', 'main moved on'], repo);
+  let seen = null;
+  t.args.gemini = fakeAgent([async ({ worktreePath }) => {
+    seen = fs.existsSync(path.join(worktreePath, 'fresh.md'));
+    return { exitCode: 0, timedOut: false };
+  }]);
+  const result = await runLearnStage(t.args);
+  assert.strictEqual(result.status, 'learned');
+  assert.strictEqual(seen, true);
+});
+
+test('learn: a leftover local branch with unpushed work keeps it and merges the base in', async () => {
+  const t = makeLearn();
+  const repo = t.harness.repoPath;
+  git(['checkout', '-b', 'harness/learn-7'], repo);
+  write(repo, 'rules/old.md', 'unpushed lesson\n');
+  git(['add', '-A'], repo);
+  git(['commit', '-m', 'unpushed lesson'], repo);
+  git(['checkout', 'main'], repo);
+  write(repo, 'fresh.md', 'new on main\n');
+  git(['add', '-A'], repo);
+  git(['commit', '-m', 'main moved on'], repo);
+  let seen = null;
+  t.args.gemini = fakeAgent([async ({ worktreePath }) => {
+    seen = ['rules/old.md', 'fresh.md'].map((f) => fs.existsSync(path.join(worktreePath, f)));
+    return { exitCode: 0, timedOut: false };
+  }]);
+  const result = await runLearnStage(t.args);
+  assert.strictEqual(result.status, 'learned');
+  assert.deepStrictEqual(seen, [true, true]);
+  assert.match(git(['log', '--format=%s', 'harness/learn-7'], repo), /unpushed lesson/);
+  const merge = git(['log', '-1', '--format=%B', 'harness/learn-7'], repo);
+  assert.match(merge, /^merge\(harness\): main into harness\/learn-7 for #7/);
+  assert.match(merge, /Harness-Version: test/);
+});
+
+test('learn: a dry run leaves the local harness branch where it was', async () => {
+  const t = makeLearn();
+  const repo = t.harness.repoPath;
+  git(['checkout', '-b', 'harness/learn-7'], repo);
+  write(repo, 'rules/old.md', 'unpushed lesson\n');
+  git(['add', '-A'], repo);
+  git(['commit', '-m', 'unpushed lesson'], repo);
+  git(['checkout', 'main'], repo);
+  write(repo, 'fresh.md', 'new on main\n');
+  git(['add', '-A'], repo);
+  git(['commit', '-m', 'main moved on'], repo);
+  const before = git(['rev-parse', 'harness/learn-7'], repo);
+  let seen = null;
+  t.args.dryRun = true;
+  t.args.gemini = fakeAgent([async ({ worktreePath }) => {
+    seen = fs.existsSync(path.join(worktreePath, 'fresh.md'));
+    return { exitCode: 0, timedOut: false };
+  }]);
+  const result = await runLearnStage(t.args);
+  assert.strictEqual(result.status, 'dry-run');
+  assert.strictEqual(seen, true);
+  assert.strictEqual(git(['rev-parse', 'harness/learn-7'], repo), before);
+  assert.deepStrictEqual(t.trello.calls.filter((c) => !['getCardComments', 'claimCard', 'releaseClaim'].includes(c[0])), []);
+});
