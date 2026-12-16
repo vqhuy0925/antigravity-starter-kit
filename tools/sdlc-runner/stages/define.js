@@ -2,92 +2,66 @@
 
 const path = require('path');
 const { getCardProject, NO_OPEN_QUESTIONS_MARKER } = require('../lib/trello');
-const { getProjectConfig, getStageModel } = require('../lib/config');
+const { getProjectConfig } = require('../lib/config');
 const { loadRoles, getProjectRoles } = require('../lib/policy');
-const { prepareStageWorkspace } = require('../lib/gemini');
+const { RunnerState } = require('../lib/claims');
+const { runStage } = require('../lib/stage-engine');
 const {
   getStoryBranch,
   getStoryFolderName,
   readOptionalFile,
-  resolveSkillDir,
   getWorkspaceDocsDir,
   getReposContext,
-  createProjectWorktrees,
-  removeProjectWorktrees,
-  verifyProjectRails,
-  commitAndPushWorktrees,
 } = require('./common');
 
 /**
  * Define stage: To Do/Idea -> Doing/Defined
  * Generates intent.md, questions.md, and .define/comment.md via Antigravity CLI (`agy`).
  * Supports both single-repo and multi-repo projects (e.g. acme-app with backend + ui).
+ * The shared lifecycle (claim, worktrees, rails, repair, push, failure report) is `runStage`.
  */
-async function runDefineStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false }) {
-  const claimed = await trello.claimCard(card, 'define', dryRun);
-  if (!claimed) return { status: 'skipped', reason: 'already claimed or failed' };
-
-  const projectName = getCardProject(card, config.defaultProject);
-  const proj = getProjectConfig(config, projectName);
+async function runDefineStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false, state = null }) {
+  const proj = getProjectConfig(config, getCardProject(card, config.defaultProject));
   const roles = getProjectRoles(loadRoles(config.rolesPath), proj.name);
   const branchName = getStoryBranch(config, card);
   const storySlug = getStoryFolderName(card);
-  const worktreePath = path.join(config.worktreeRoot, `${card.idShort}-define`);
-  const workspaceDocsDir = getWorkspaceDocsDir(proj);
+  const docsDir = getWorkspaceDocsDir(proj);
   const reposContext = getReposContext(proj);
 
-  try {
-    const worktrees = createProjectWorktrees({
-      gh,
-      proj,
-      worktreePath,
-      branchName,
-      fromOrigin: true,
-    });
-
-    prepareStageWorkspace({
-      worktreePath,
-      skillDir: resolveSkillDir(config, 'sdlc-define'),
-      files: {
-        'card.json': card,
+  return runStage({
+    name: 'define',
+    ctx: { card, config, trello, gh, gemini, telegram, dryRun, state: state || new RunnerState({ logDir: config.logDir }) },
+    proj,
+    branchName,
+    storySlug,
+    worktreeName: `${card.idShort}-define`,
+    fromOrigin: true,
+    preflight: null,
+    steps: [{
+      type: 'agent',
+      name: 'define-agent',
+      stage: 'define',
+      skill: 'sdlc-define',
+      commitMessage: `docs(${proj.name}): define #${card.idShort} ${storySlug}`,
+      files: () => ({
         'context.json': {
           project: proj.name,
-          docsDir: workspaceDocsDir,
+          docsDir,
           storySlug,
           branchName,
           roles,
           ...(reposContext ? { repos: reposContext } : {}),
         },
-      },
-    });
+      }),
+    }],
+    nextOnFailure: 'Read the log, then remove the `ai-define-failed` label to run Define again.',
+    onSuccess: async (run) => {
+      const commentText = readOptionalFile(path.join(run.worktreePath, '.define/comment.md')) ||
+        `**AI Agent — Define (#${card.idShort})**\n\nDrafted \`intent.md\` and \`questions.md\` on branch \`${branchName}\`.`;
+      const questionsText = readOptionalFile(path.join(run.worktreePath, docsDir, storySlug, 'questions.md')) || '';
+      const hasOpenQuestions = /^###\s+Q-\d+.*\bopen:/m.test(questionsText);
+      const finalComment = hasOpenQuestions ? commentText : `${commentText}\n\n${NO_OPEN_QUESTIONS_MARKER}`;
 
-    const runRes = await gemini.runStage({ stage: 'define', worktreePath, cardId: card.idShort });
-    if (runRes.exitCode !== 0 || runRes.timedOut) {
-      throw new Error(`Agent (${config.cli || 'agy'}) define run failed (exit ${runRes.exitCode}, timedOut=${runRes.timedOut})`);
-    }
-
-    const railCheck = verifyProjectRails({ gh, proj, worktrees, stage: 'define', storySlug });
-    if (!railCheck.ok) {
-      throw new Error(`Rails rejected define output: ${railCheck.violations.join('; ')}`);
-    }
-
-    const commentText = readOptionalFile(path.join(worktreePath, '.define/comment.md')) ||
-      `**AI Agent — Define (#${card.idShort})**\n\nDrafted \`intent.md\` and \`questions.md\` on branch \`${branchName}\`.`;
-    const questionsText = readOptionalFile(path.join(worktreePath, workspaceDocsDir, storySlug, 'questions.md')) || '';
-    const hasOpenQuestions = /^###\s+Q-\d+.*\bopen:/m.test(questionsText);
-    const finalComment = hasOpenQuestions ? commentText : `${commentText}\n\n${NO_OPEN_QUESTIONS_MARKER}`;
-
-    if (!dryRun) {
-      commitAndPushWorktrees({
-        gh,
-        worktrees,
-        branchName,
-        message: `docs(${proj.name}): define #${card.idShort} ${storySlug}`,
-        model: getStageModel(config, 'define'),
-        harnessVersion: config.harnessVersion,
-        runBy: config.runBy,
-        cli: config.cli,
-      });
       await trello.addComment(card.id, finalComment);
       await trello.addLabelToCard(card.id, 'ai-defined', 'green');
       if (!card.labels?.some((l) => l.name.startsWith('project:'))) {
@@ -105,19 +79,10 @@ async function runDefineStage({ card, config, trello, gh, gemini, telegram = nul
           hint: `Reply to this message (or send "#${card.idShort} <your answers>") to continue to Design.`,
         }).catch(() => {});
       }
-    }
 
-    return { status: 'defined', branchName, hasOpenQuestions };
-  } catch (err) {
-    if (!dryRun) {
-      await trello.addLabelToCard(card.id, 'ai-define-failed', 'red').catch(() => {});
-      await trello.addComment(card.id, `**AI Agent — Define failed**\n\n${err.message}`).catch(() => {});
-    }
-    return { status: 'failed', error: err.message };
-  } finally {
-    await trello.releaseClaim(card.id, 'define', dryRun).catch(() => {});
-    removeProjectWorktrees({ gh, proj, worktreePath });
-  }
+      return { status: 'defined', branchName, hasOpenQuestions };
+    },
+  });
 }
 
 module.exports = { runDefineStage };
