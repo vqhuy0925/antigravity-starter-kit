@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const { runCommand, quoteCmdArg, resolveSpawnTarget } = require('./proc');
 const { getStageModel } = require('./config');
 
 const STAGE_PROMPTS = {
@@ -82,105 +82,23 @@ function parseGeminiStreamOutput(rawOutput) {
   return lastText.trim();
 }
 
-/** Quote a single argument for Windows `cmd.exe` when spawning `.cmd`/`.bat` shims. */
-function quoteCmdArg(arg) {
-  const str = String(arg);
-  if (!/[\s"&|<>^()]/.test(str)) return str;
-  return `"${str.replace(/"/g, '\\"')}"`;
-}
-
-/**
- * On Windows, resolve `.exe` directly so `spawn(..., { shell: false })` preserves argv safely.
- * Fall back to `shell: true` with quoted args only for `.cmd`/`.bat` shims.
- */
-function resolveSpawnTarget(bin, args) {
-  if (process.platform !== 'win32') {
-    return { command: bin, args, useShell: false };
-  }
-  let resolved = bin;
-  if (!/[\\/]/.test(bin) && !/\.(exe|cmd|bat)$/i.test(bin)) {
-    const where = spawnSync('where.exe', [bin], { encoding: 'utf8' });
-    if (where.status === 0 && where.stdout.trim()) {
-      const candidates = where.stdout.trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      resolved = candidates.find((c) => /\.exe$/i.test(c))
-        || candidates.find((c) => /\.(cmd|bat)$/i.test(c))
-        || bin;
-    }
-  }
-  const useShell = !/\.exe$/i.test(resolved);
-  if (!useShell) {
-    return { command: resolved, args, useShell: false };
-  }
-  return {
-    command: quoteCmdArg(resolved),
-    args: args.map(quoteCmdArg),
-    useShell: true,
-  };
-}
-
 /**
  * Run Antigravity CLI (`agy`) or Gemini CLI (`gemini`) in headless `-p` mode inside a worktree.
  */
-function defaultSpawnGemini({ bin, args, cwd, timeoutMs, logPath }) {
-  return new Promise((resolve) => {
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    const logStream = fs.createWriteStream(logPath, { flags: 'w' });
-    const target = resolveSpawnTarget(bin, args);
-    const child = spawn(target.command, target.args, {
-      cwd,
-      env: { ...process.env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      shell: target.useShell,
-    });
-
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-    }, timeoutMs);
-
-    child.stdout.on('data', (chunk) => {
-      const str = chunk.toString('utf8');
-      stdout += str;
-      logStream.write(str);
-    });
-    child.stderr.on('data', (chunk) => {
-      const str = chunk.toString('utf8');
-      stderr += str;
-      logStream.write(str);
-    });
-
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      stderr += err.message;
-      logStream.write(`${err.message}\n`);
-      logStream.end();
-      resolve({
-        exitCode: 1,
-        timedOut,
-        stdout,
-        stderr,
-        logPath,
-        finalText: '',
-      });
-    });
-
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      logStream.end();
-      resolve({
-        exitCode: code ?? 1,
-        timedOut,
-        stdout,
-        stderr,
-        logPath,
-        finalText: parseGeminiStreamOutput(stdout),
-      });
-    });
-  });
+async function defaultSpawnGemini({ bin, args, cwd, timeoutMs, logPath }) {
+  const res = await runCommand({ command: bin, args, cwd, timeoutMs, logPath });
+  // stdout is only a tail: parse the final text from the full log when there is one.
+  let raw = res.stdout;
+  if (logPath && fs.existsSync(logPath)) raw = fs.readFileSync(logPath, 'utf8');
+  return {
+    exitCode: res.exitCode,
+    timedOut: res.timedOut,
+    startFailed: res.startFailed,
+    stdout: res.stdout,
+    stderr: res.stderr,
+    logPath,
+    finalText: parseGeminiStreamOutput(raw),
+  };
 }
 
 class GeminiRunner {

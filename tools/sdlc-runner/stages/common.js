@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { runCommand } = require('../lib/proc');
 const { verifyWorktreeRails, commitAsAiAgent } = require('../lib/rails');
 
 /** Create a URL-safe 1-3 word slug from a card title. */
@@ -40,22 +40,9 @@ function readOptionalJson(filePath) {
   return JSON.parse(raw);
 }
 
-/** Run a shell command (like npm test, E2E suite, or deploy script) in cwd. */
-function runShellCommand(command, cwd, timeoutMs = 10 * 60 * 1000, extraEnv = null) {
-  const res = spawnSync(command, {
-    cwd,
-    shell: true,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    maxBuffer: 20 * 1024 * 1024,
-    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
-  });
-  return {
-    ok: res.status === 0,
-    exitCode: res.status ?? 1,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
-  };
+/** Run a shell command (like npm test, E2E suite, or deploy script) in cwd. Async; see `runCommand`. */
+function runShellCommand(command, cwd, timeoutMs = 10 * 60 * 1000, extraEnv = null, logPath = null) {
+  return runCommand({ command, cwd, timeoutMs, env: extraEnv, logPath });
 }
 
 /** Return true if a repo-relative file path looks like a frontend UI file. */

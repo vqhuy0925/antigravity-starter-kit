@@ -115,7 +115,7 @@ async function runDeployStage({ card, config, trello, gh, gemini, telegram = nul
     }
 
     if (!dryRun) {
-      const deployRes = runShellCommand(proj.deployCommand, proj.repoPath);
+      const deployRes = await runShellCommand(proj.deployCommand, proj.repoPath);
       if (!deployRes.ok) {
         throw new Error(`Deploy command failed (exit ${deployRes.exitCode}): ${deployRes.stderr.slice(-500)}`);
       }
@@ -124,7 +124,7 @@ async function runDeployStage({ card, config, trello, gh, gemini, telegram = nul
       if (healthFailures.length > 0) {
         let rollbackNote = 'No rollbackCommand configured.';
         if (proj.rollbackCommand) {
-          const rbRes = runShellCommand(proj.rollbackCommand, proj.repoPath);
+          const rbRes = await runShellCommand(proj.rollbackCommand, proj.repoPath);
           rollbackNote = rbRes.ok ? 'Auto-rollback succeeded.' : `Auto-rollback failed (exit ${rbRes.exitCode}).`;
         }
         const incidentList = config.trello.lists.backlog || config.trello.lists.operate;

@@ -120,7 +120,7 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
       if (!wt.e2eCommand) continue;
       const ahead = countCommitsAhead(gh, wt.wtPath, wt.baseBranch);
       if (ahead === 0) continue;
-      const e2eRes = runShellCommand(wt.e2eCommand, wt.wtPath, 10 * 60 * 1000, {
+      const e2eRes = await runShellCommand(wt.e2eCommand, wt.wtPath, 10 * 60 * 1000, {
         SDLC_EVIDENCE_DIR: evidenceDir,
       });
       if (!e2eRes.ok) {
@@ -185,7 +185,7 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
       for (const wt of worktrees) {
         const changed = (fixRail.changedByRepo[wt.key] || []).filter((f) => !f.startsWith('.define/'));
         if (worktrees.length > 1 && changed.length === 0) continue;
-        const checkAfterFix = runShellCommand(wt.checkCommand, wt.wtPath);
+        const checkAfterFix = await runShellCommand(wt.checkCommand, wt.wtPath);
         if (!checkAfterFix.ok) {
           throw new Error(`[${wt.key}] Checks failed after fix round (exit ${checkAfterFix.exitCode}):\n${checkAfterFix.stderr.slice(-800) || checkAfterFix.stdout.slice(-800)}`);
         }

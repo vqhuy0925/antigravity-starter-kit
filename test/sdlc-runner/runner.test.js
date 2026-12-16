@@ -326,7 +326,7 @@ test('probeLogChecks and runOperateProbes detect staging log errors, create inci
     notifyHumanGate: async (payload) => tgAlerts.push(payload),
   };
 
-  const logFails = probeLogChecks(
+  const logFails = await probeLogChecks(
     [{ name: 'backend-docker', command: 'ssh vps docker logs', errorPattern: 'ERROR|Exception' }],
     { runCmdFn: () => ({ ok: true, exitCode: 0, stdout: 'INFO started\nERROR NullPointerException in PatientService', stderr: '' }) }
   );

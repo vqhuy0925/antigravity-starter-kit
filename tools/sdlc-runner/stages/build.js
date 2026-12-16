@@ -165,7 +165,7 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
     }
 
     // Watcher runs checkCommand on every repo that has code changes (with 1 automatic self-fix retry on failure)
-    const runChangedChecks = (changedByRepo) => {
+    const runChangedChecks = async (changedByRepo) => {
       const reports = [];
       for (const wt of worktrees) {
         const changed = (changedByRepo[wt.key] || []).filter((f) => !f.startsWith('.define/'));
@@ -177,7 +177,7 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
         if (worktrees.length > 1 && nonDocChanges.length === 0 && wt.isDocsRepo) {
           continue;
         }
-        const check = runShellCommand(wt.checkCommand, wt.wtPath);
+        const check = await runShellCommand(wt.checkCommand, wt.wtPath);
         if (!check.ok) {
           const detail = (check.stderr || check.stdout || '').slice(-1200);
           return { ok: false, failedRepo: wt.key, command: wt.checkCommand, exitCode: check.exitCode, detail, reports };
@@ -187,7 +187,7 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
       return { ok: true, reports };
     };
 
-    let checkOutcome = runChangedChecks(buildRail.changedByRepo);
+    let checkOutcome = await runChangedChecks(buildRail.changedByRepo);
     if (!checkOutcome.ok) {
       // One automatic self-fix round in the same worktree so implementation work isn't discarded
       const fixPrompt = [
@@ -211,7 +211,7 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
       if (!retryRail.ok) {
         throw new Error(`Rails rejected build self-fix output: ${retryRail.violations.join('; ')}`);
       }
-      checkOutcome = runChangedChecks(retryRail.changedByRepo);
+      checkOutcome = await runChangedChecks(retryRail.changedByRepo);
       if (!checkOutcome.ok) {
         throw new Error(`[${checkOutcome.failedRepo}] Check command '${checkOutcome.command}' failed after self-fix retry (exit ${checkOutcome.exitCode}):\n${checkOutcome.detail.slice(-800)}`);
       }

@@ -19,14 +19,14 @@ const {
  * Inspect staging logs via shell commands (e.g. `ssh vps "docker logs --since 15m app_backend"`).
  * Flags any check whose command exits non-zero or whose output matches `errorPattern`.
  */
-function probeLogChecks(logChecks = [], { cwd = process.cwd(), runCmdFn = runShellCommand } = {}) {
+async function probeLogChecks(logChecks = [], { cwd = process.cwd(), runCmdFn = runShellCommand } = {}) {
   const failures = [];
   for (const check of logChecks) {
     if (!check || !check.command) continue;
     const name = check.name || 'staging-log';
     const pattern = check.errorPattern || 'ERROR|FATAL|Exception';
     const maxLines = Number(check.maxLines || 15);
-    const res = runCmdFn(check.command, cwd, Number(check.timeoutMs || 60 * 1000));
+    const res = await runCmdFn(check.command, cwd, Number(check.timeoutMs || 60 * 1000));
     if (!res.ok) {
       failures.push(`[${name}] log command failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim().slice(-300)}`);
       continue;
@@ -61,7 +61,7 @@ async function runOperateProbes({
   if (!hasHealth && !hasLogs) return { ok: true, failures: [] };
 
   const healthFailures = hasHealth ? await probeHealthChecks(proj.healthChecks, fetchImpl) : [];
-  const logFailures = hasLogs ? probeLogChecks(proj.logChecks, { cwd: proj.repoPath || process.cwd(), runCmdFn }) : [];
+  const logFailures = hasLogs ? await probeLogChecks(proj.logChecks, { cwd: proj.repoPath || process.cwd(), runCmdFn }) : [];
   const failures = [...healthFailures, ...logFailures];
 
   if (failures.length > 0 && !dryRun) {
