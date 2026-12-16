@@ -7,8 +7,9 @@ const { getProjectConfig, getStageModel } = require('../lib/config');
 const { evaluateRouteDecision } = require('../lib/route');
 const { RunnerState } = require('../lib/claims');
 const { runStage } = require('../lib/stage-engine');
-const { matchesAny, commitWithAiIdentity } = require('../lib/rails');
-const { tailOutput } = require('../lib/failure');
+const { matchesAny, commitWithAiIdentity, isTestFile } = require('../lib/rails');
+const { StageFailure, tailOutput } = require('../lib/failure');
+const { reportBaseRed } = require('../lib/base-defect');
 const {
   getStoryBranch,
   getStoryFolderName,
@@ -117,6 +118,27 @@ function diffFacts(gh, worktrees) {
   return { totalDiffLines, uiChanged, diffStat: stats.join(' | ') };
 }
 
+/**
+ * What the story itself changed against the base that the pull request body names (design 3.6):
+ * protected paths, and test files it deleted. After the merge gate `origin/<base>...HEAD` holds the
+ * story's changes only, so a path that changed only on the base is not listed.
+ */
+function protectedLines(gh, wt) {
+  const entries = gitPaths(gh, wt, ['diff', '--name-status', '--no-renames', `origin/${wt.baseBranch}...HEAD`]);
+  const changed = [];
+  const deletedTests = [];
+  for (let i = 0; i + 1 < entries.length; i += 2) {
+    const status = entries[i];
+    const file = entries[i + 1];
+    if (matchesAny(file, wt.protectedPaths || [])) changed.push(file);
+    else if (status === 'D' && isTestFile(file)) deletedTests.push(file);
+  }
+  return [
+    ...(changed.length ? [`Protected files changed: ${changed.join(', ')}`] : []),
+    ...(deletedTests.length ? [`Test files deleted: ${deletedTests.join(', ')}`] : []),
+  ];
+}
+
 /** `.define/review.json` has at least one `serious` finding. */
 function hasSeriousFindings(run) {
   const file = path.join(run.worktreePath, '.define', 'review.json');
@@ -167,8 +189,11 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
     },
   });
 
-  /** Commit what is staged (a merge) as AI Agent, with the trailers every AI commit carries. */
-  const commitMerge = (wt) => commitWithAiIdentity({
+  /**
+   * Commit what is staged (a merge) as AI Agent, with the trailers every AI commit carries. Not in
+   * dryRun: the local story branch must not move; the later gates run on the uncommitted merge.
+   */
+  const commitMerge = (wt) => !dryRun && commitWithAiIdentity({
     ghClient: gh,
     worktreePath: wt.wtPath,
     message: `merge(${proj.name}): ${wt.baseBranch} into ${branchName} for #${card.idShort}`,
@@ -209,6 +234,8 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
     if (run.data.cleanMerge === undefined) run.data.cleanMerge = true;
     const conflicts = [];
     for (const wt of run.worktrees) {
+      // Only in dryRun: the clean merge of the first pass is left uncommitted; it is still the merge.
+      if (mergeInProgress(gh, wt)) continue;
       try {
         gh.git([...AI_IDENTITY, 'merge', '--no-commit', `origin/${wt.baseBranch}`], wt.wtPath);
       } catch (err) {
@@ -230,6 +257,14 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
     }
     const list = conflicts.flatMap(({ wt, files }) => files.map((f) => displayPath(wt, f)));
     const bases = [...new Set(conflicts.map((c) => c.wt.baseBranch))].join(', ');
+    if (dryRun) {
+      // A dry run repairs nothing: the conflict is the result (the engine aborts the merge).
+      throw new StageFailure({
+        failureClass: 'story-red',
+        cause: `merge-base: merge conflict with ${bases} in ${list.join(', ')} (dry run: not repaired)`,
+        output: `Unmerged paths:\n${list.join('\n')}`,
+      });
+    }
     return {
       ok: false,
       cause: `merge conflict with ${bases} in ${list.join(', ')}`,
@@ -334,7 +369,12 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
     return null;
   };
 
-  const noFindings = (run) => !hasSeriousFindings(run);
+  // Decided once, before the fix runs: the fix agent may rewrite review.json, never switch off the gates after it.
+  const decideFix = (run) => {
+    run.data.fixRan = hasSeriousFindings(run);
+    return !run.data.fixRan;
+  };
+  const noFix = (run) => !run.data.fixRan;
 
   return runStage({
     name: 'verify',
@@ -355,17 +395,18 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
         name: 'fix',
         stage: 'fix',
         skill: 'sdlc-verify',
-        skipIf: noFindings,
+        skipIf: decideFix,
         repairBudget: 1,
         countsAsRepair: true,
         commitMessage: `fix(${proj.name}): address review findings for #${card.idShort}`,
         files: agentFiles,
       },
       // After the fix, with the fix's own round; nothing to check again when there was no fix.
-      { type: 'gate', name: 'check', blameBase: true, skipIf: noFindings, run: checkGate },
-      { type: 'gate', name: 'e2e-all', skipIf: noFindings, run: e2eGate },
+      { type: 'gate', name: 'check', blameBase: true, skipIf: noFix, run: checkGate },
+      { type: 'gate', name: 'e2e-all', skipIf: noFix, run: e2eGate },
       { type: 'runner', name: 'route', run: routeStep },
     ],
+    onBaseRed: (run, failure) => reportBaseRed(ctx, proj, failure, [{ key: failure.repos[0], sha: failure.sha, output: failure.output }]),
     nextOnFailure: 'Read the log, then remove the `ai-verify-failed` label to run Verify again.',
     onSuccess: async (run) => {
       const route = run.data.route;
@@ -382,7 +423,7 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
           branchName,
           baseBranch: wt.baseBranch,
           title: wt.relDir ? `[#${card.idShort}] [${wt.key}] ${card.name}` : `[#${card.idShort}] ${card.name}`,
-          body: prBody,
+          body: [prBody, protectedLines(gh, wt).join('\n')].filter(Boolean).join('\n\n'),
           labels: [route.route],
         });
         if (pr && pr.url) prUrls.push(wt.relDir ? `${wt.key}: ${pr.url}` : pr.url);

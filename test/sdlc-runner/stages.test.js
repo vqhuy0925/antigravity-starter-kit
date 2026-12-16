@@ -473,7 +473,10 @@ function makeVerifyStory({
   const branchName = getStoryBranch(config, card);
   const r = fixture.repoPath;
   git(['checkout', '-b', branchName], r);
-  for (const [rel, content] of Object.entries(storyFiles)) write(r, rel, content);
+  for (const [rel, content] of Object.entries(storyFiles)) {
+    if (content === null) fs.rmSync(path.join(r, rel), { force: true });
+    else write(r, rel, content);
+  }
   git(['add', '-A'], r);
   git(['commit', '-m', 'build'], r);
   git(['push', 'origin', branchName], r);
@@ -611,6 +614,116 @@ test('verify: check red after merge and base red -> base-red', async () => {
   assert.strictEqual(result.failureClass, 'base-red');
   assert.strictEqual(t.args.gemini.calls.length, 0);
   assert.ok(labels(t).includes('ai-blocked:base-red'));
+});
+
+test('verify: a red base opens one defect card and records the blocked state for verify', async () => {
+  const t = makeVerifyStory({ storyRed: () => true, baseRed: true });
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.failureClass, 'base-red');
+  const created = createCalls(t);
+  assert.strictEqual(created.length, 1);
+  assert.deepStrictEqual(created[0][1].labels, ['defect', 'base-red', 'project:acme-app']);
+  assert.strictEqual(created[0][1].listName, t.config.trello.lists.backlog);
+  assert.match(created[0][1].desc, /FAIL in base/);
+  const blocked = t.state.getBlocked(t.card.id);
+  assert.strictEqual(blocked.stage, 'verify');
+  assert.strictEqual(blocked.label, 'ai-blocked:base-red');
+});
+
+test('verify: no second defect card while one is open in the backlog', async () => {
+  const t = makeVerifyStory({ storyRed: () => true, baseRed: true });
+  t.trello.getCardsInList = async () => [
+    { id: 'd1', name: 'Base branch red', labels: [{ name: 'defect' }, { name: 'base-red' }, { name: 'project:acme-app' }] },
+  ];
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.failureClass, 'base-red');
+  assert.strictEqual(createCalls(t).length, 0);
+});
+
+test('verify: a fix that clears review.json does not skip the gates after it', async () => {
+  const t = makeVerifyStory({ storyRed: (n) => n >= 2 });
+  const agent = fakeAgent([
+    writes(ONE_FINDING),
+    writes({ 'src/a.js': 'fixed', '.define/review.json': '{"serious":[]}' }),
+    writes({ 'src/a.js': 'repaired' }),
+  ]);
+  t.args.gemini = agent;
+  const result = await runVerifyStage(t.args);
+  assert.deepStrictEqual(stagesOf(agent), ['review', 'fix', 'repair']);
+  assert.strictEqual(result.failureClass, 'story-red');
+  assert.strictEqual(t.commands.filter((c) => c.command === 'chk' && !c.base).length, 3, 'check ran after the fix and after its repair');
+  assert.ok(!labels(t).includes('ai-verified'));
+});
+
+test('verify: a dry run leaves the local story branch where it was', async () => {
+  const t = makeVerifyStory({ baseFiles: { 'other.js': 'base' } });
+  t.args.dryRun = true;
+  t.args.gemini = fakeAgent([writes(NO_FINDINGS)]);
+  const before = git(['rev-parse', t.branchName], t.repoPath).trim();
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.status, 'dry-run', JSON.stringify(result));
+  assert.strictEqual(git(['rev-parse', t.branchName], t.repoPath).trim(), before);
+  assert.deepStrictEqual(t.trello.calls.map((c) => c[0]), ['claimCard', 'releaseClaim']);
+
+  // A repair round re-runs the merge gate on the uncommitted merge of the first pass.
+  const red = makeVerifyStory({ baseFiles: { 'other.js': 'base' }, storyRed: (n) => n === 1 });
+  red.args.dryRun = true;
+  red.args.gemini = fakeAgent([writes({}), writes(NO_FINDINGS)]);
+  const before2 = git(['rev-parse', red.branchName], red.repoPath).trim();
+  const result2 = await runVerifyStage(red.args);
+  assert.strictEqual(result2.status, 'dry-run', JSON.stringify(result2));
+  assert.deepStrictEqual(stagesOf(red.args.gemini), ['repair', 'review']);
+  assert.strictEqual(git(['rev-parse', red.branchName], red.repoPath).trim(), before2);
+});
+
+test('verify: a conflict in a dry run is reported red without a repair', async () => {
+  const t = makeVerifyStory({
+    files: { 'README.md': 'x\n', 'src/a.js': 'a0' },
+    storyFiles: { 'src/a.js': 'story' },
+    baseFiles: { 'src/a.js': 'main' },
+  });
+  t.args.dryRun = true;
+  const before = git(['rev-parse', t.branchName], t.repoPath).trim();
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.status, 'failed');
+  assert.match(result.error, /merge conflict with main in src\/a\.js/);
+  assert.strictEqual(t.args.gemini.calls.length, 0);
+  assert.strictEqual(git(['rev-parse', t.branchName], t.repoPath).trim(), before);
+});
+
+test('verify: the PR body lists protected files and deleted tests the story changed, not the base', async () => {
+  const t = makeVerifyStory({
+    files: { 'README.md': 'x\n', 'build.config.js': 'v1', 'other.config.js': 'v1', 'test/a.test.js': 't' },
+    repo: { protectedPaths: ['*.config.js'] },
+    storyFiles: { 'src/a.js': 'story', 'build.config.js': 'story', 'test/a.test.js': null },
+    baseFiles: { 'other.config.js': 'v2' },
+  });
+  t.args.gemini = fakeAgent([writes({ ...NO_FINDINGS, '.define/mr.md': 'Summary' })]);
+  let body = null;
+  const inner = t.args.gh.execFn;
+  t.args.gh.execFn = (bin, args, opts) => {
+    if (bin === 'gh' && args[0] === 'pr' && args[1] === 'create') body = fs.readFileSync(args[args.indexOf('--body-file') + 1], 'utf8');
+    return inner(bin, args, opts);
+  };
+  const result = await runVerifyStage(t.args);
+  assert.strictEqual(result.status, 'verified', JSON.stringify(result));
+  assert.match(body, /^Summary/);
+  assert.match(body, /\nProtected files changed: build\.config\.js(\n|$)/);
+  assert.match(body, /\nTest files deleted: test\/a\.test\.js(\n|$)/);
+  assert.doesNotMatch(body, /other\.config\.js/);
+});
+
+test('verify: no protected line in the PR body when the story changed none', async () => {
+  const t = makeVerifyStory({ repo: { protectedPaths: ['*.config.js'] }, files: { 'README.md': 'x\n', 'b.config.js': 'v1' }, baseFiles: { 'b.config.js': 'v2' } });
+  t.args.gemini = fakeAgent([writes({ ...NO_FINDINGS, '.define/mr.md': 'Summary' })]);
+  let body = null;
+  const inner = t.args.gh.execFn;
+  t.args.gh.execFn = (bin, args, opts) => {
+    if (bin === 'gh' && args[0] === 'pr' && args[1] === 'create') body = fs.readFileSync(args[args.indexOf('--body-file') + 1], 'utf8');
+    return inner(bin, args, opts);
+  };
+  await runVerifyStage(t.args);
+  assert.strictEqual(body, 'Summary');
 });
 
 test('verify: findings are fixed even when the gates used both rounds', async () => {
