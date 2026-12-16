@@ -6,7 +6,7 @@ const { getProjectConfig } = require('../lib/config');
 const { RunnerState } = require('../lib/claims');
 const { runStage } = require('../lib/stage-engine');
 const { probeHealthChecks } = require('./deploy');
-const { readOptionalFile, runShellCommand, getReposContext } = require('./common');
+const { readOptionalFile, runShellCommand, getReposContext, startFromBase } = require('./common');
 
 /**
  * Inspect staging logs via shell commands (e.g. `ssh vps "docker logs --since 15m app_backend"`).
@@ -141,6 +141,15 @@ async function runOperateStage({ card, config, trello, gh, gemini, telegram = nu
     fromOrigin: true,
     preflight: null,
     steps: [
+      {
+        // Read-only: every diagnosis reads the current base, whatever a leftover branch points at.
+        type: 'runner',
+        name: 'base',
+        run: (run) => {
+          for (const wt of run.worktrees) startFromBase({ gh, wt, dryRun });
+          return null;
+        },
+      },
       {
         type: 'runner',
         name: 'notes',

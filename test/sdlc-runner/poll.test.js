@@ -19,6 +19,7 @@ const card = (id, idShort, labelNames = []) => ({ id, idShort, name: `Card ${idS
  * `t.commands`; a command in `t.red` fails, and a `t.startFails` one cannot start.
  */
 function makePoll({ cards = {}, project = {}, repoKeys = null, stateOpts = {} } = {}) {
+  const t = {};
   const root = makeTempDir();
   const fixtures = {};
   let projectConfig;
@@ -45,12 +46,25 @@ function makePoll({ cards = {}, project = {}, repoKeys = null, stateOpts = {} } 
     projects: { 'acme-app': projectConfig },
   }));
   const config = loadConfig(configPath);
+  // The board, as Trello keeps it: every fetch returns fresh copies; label calls change the board.
   const trello = fakeTrello();
+  const findCard = (id) => Object.values(cards).flat().find((c) => c.id === id);
+  for (const method of ['addLabelToCard', 'removeLabelFromCard']) {
+    const recorded = trello[method];
+    trello[method] = async (id, name, ...rest) => {
+      const res = await recorded(id, name, ...rest);
+      const c = findCard(id);
+      if (c && method === 'addLabelToCard' && !c.labels.some((l) => l.name === name)) c.labels.push({ name });
+      if (c && method === 'removeLabelFromCard') c.labels = c.labels.filter((l) => l.name !== name);
+      return res;
+    };
+  }
   trello.getCardsInList = async (name) => {
     trello.calls.push(['getCardsInList', name]);
-    return cards[name] || [];
+    if (t.beforeFetch) t.beforeFetch(name, trello.calls.filter((c) => c[0] === 'getCardsInList' && c[1] === name).length);
+    return JSON.parse(JSON.stringify(cards[name] || []));
   };
-  const t = { root, fixtures, config, trello, red: new Set(), startFails: new Set(), commands: [] };
+  Object.assign(t, { root, fixtures, config, trello, cards, red: new Set(), startFails: new Set(), commands: [] });
   t.runCmd = async (command, cwd, timeoutMs, env, logPath) => {
     const m = /^base-(.+)-[0-9a-f]{7}$/.exec(path.basename(cwd));
     t.commands.push({ command, cwd, base: m ? m[1] : null });
@@ -288,4 +302,30 @@ test('createDeps gives the stages one runner state under logDir', () => {
   const deps = createDeps({ logDir, trello: { apiKeyEnv: 'X_KEY', tokenEnv: 'X_TOKEN', boardId: 'b' }, telegram: {} });
   assert.ok(deps.state instanceof RunnerState);
   assert.strictEqual(deps.state.file, path.join(logDir, 'runner-state.json'));
+});
+
+test('poll: the queue works from the cards as they are after the pre-pass', async () => {
+  const c1 = card('c1', 1, ['release-ready', 'release:approved']);
+  const t = makePoll({ cards: { Verified: [c1] }, project: { deployCommand: 'deploy' } });
+  // A person removes the approval while the pre-pass runs: the second fetch sees it gone.
+  t.beforeFetch = (name, n) => {
+    if (name === 'Verified' && n === 2) t.cards.Verified[0].labels = [{ name: 'release-ready' }];
+  };
+  const summary = await t.poll();
+  assert.deepStrictEqual(calls(t, 'claimCard'), []);
+  assert.strictEqual(summary.find((s) => s.stage === 'deploy').status, 'waiting');
+});
+
+test('poll: a label a Telegram reply adds in step 0 is acted on in the same poll', async () => {
+  const d1 = card('d1', 1, ['defect', 'ai-diagnosed']);
+  const t = makePoll({ cards: { Operate: [d1] } });
+  const telegram = {
+    isConfigured: () => true,
+    syncReplies: async () => {
+      t.cards.Operate[0].labels.push({ name: 'decision:dismiss' });
+      return [];
+    },
+  };
+  const summary = await t.poll({ telegram });
+  assert.strictEqual(summary.find((s) => s.stage === 'operate').status, 'decision-recorded');
 });

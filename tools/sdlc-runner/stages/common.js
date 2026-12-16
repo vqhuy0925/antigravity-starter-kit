@@ -315,7 +315,42 @@ function countCommitsAhead(gh, wtPath, baseBranch) {
   }
 }
 
+function mergeInProgress(gh, cwd) {
+  try {
+    gh.git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], cwd);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Bring a stage worktree to the current `origin/<baseBranch>` (fetched when the worktree was created).
+ * A branch with no commits of its own (a leftover of an earlier run) is fast-forwarded. A branch with
+ * commits of its own: with `commitMerge`, the base is merged in (`--no-commit`; a conflict throws) and
+ * `commitMerge(wt)` commits it; without, the worktree is detached at the base and the branch is left as
+ * it was. In dryRun the worktree is detached first, so no branch moves. Returns what was done.
+ */
+function startFromBase({ gh, wt, dryRun = false, commitMerge = null }) {
+  const base = `origin/${wt.baseBranch}`;
+  if (dryRun) gh.git(['checkout', '--detach'], wt.wtPath);
+  const ahead = Number(gh.git(['rev-list', '--count', `${base}..HEAD`], wt.wtPath) || 0);
+  if (ahead === 0) {
+    gh.git(['merge', '--ff-only', base], wt.wtPath);
+    return 'fast-forward';
+  }
+  if (!commitMerge) {
+    gh.git(['checkout', '--detach', base], wt.wtPath);
+    return 'detached';
+  }
+  gh.git(['-c', 'user.name=AI Agent', '-c', 'user.email=ai-agent@noreply.local', 'merge', '--no-commit', '--no-ff', base], wt.wtPath);
+  if (mergeInProgress(gh, wt.wtPath)) commitMerge(wt);
+  return 'merged';
+}
+
 module.exports = {
+  mergeInProgress,
+  startFromBase,
   slugifyTitle,
   getStoryBranch,
   getStoryFolderName,

@@ -542,6 +542,16 @@ test('an agent failing twice in a writing step keeps its partial work as a check
   assert.match(commentCalls(t.trello)[0], /[Pp]artial work/);
 });
 
+test('pushOnFailure false: a failed stage commits no partial work and pushes nothing', async () => {
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' }, 1), writes({}, 1)] });
+  t.def.steps = [agentStep()];
+  t.def.pushOnFailure = false;
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'agent');
+  assert.strictEqual(git(['ls-remote', '--heads', '.', BRANCH], t.originPath).trim(), '');
+  assert.ok(labelCalls(t.trello).includes('ai-build-failed'));
+});
+
 test('a repair agent failing twice keeps its partial fix as a checkpoint', async () => {
   const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' }), writes({ 'src/fix.js': 'fix\n' }, 1), writes({}, 1)] });
   t.def.steps = [agentStep(), gateStep(alwaysRed)];

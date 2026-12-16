@@ -1406,6 +1406,7 @@ test('learn: a leftover local branch with nothing of its own starts from the cur
   write(repo, 'fresh.md', 'new on main\n');
   git(['add', '-A'], repo);
   git(['commit', '-m', 'main moved on'], repo);
+  git(['push', 'origin', 'main'], repo);
   let seen = null;
   t.args.gemini = fakeAgent([async ({ worktreePath }) => {
     seen = fs.existsSync(path.join(worktreePath, 'fresh.md'));
@@ -1427,16 +1428,17 @@ test('learn: a leftover local branch with unpushed work keeps it and merges the 
   write(repo, 'fresh.md', 'new on main\n');
   git(['add', '-A'], repo);
   git(['commit', '-m', 'main moved on'], repo);
+  git(['push', 'origin', 'main'], repo);
   let seen = null;
   t.args.gemini = fakeAgent([async ({ worktreePath }) => {
     seen = ['rules/old.md', 'fresh.md'].map((f) => fs.existsSync(path.join(worktreePath, f)));
-    return { exitCode: 0, timedOut: false };
+    return writes({ 'rules/new.md': 'lesson\n', '.define/result.json': '{"change":"proposed","title":"New"}' })({ worktreePath });
   }]);
   const result = await runLearnStage(t.args);
   assert.strictEqual(result.status, 'learned');
   assert.deepStrictEqual(seen, [true, true]);
   assert.match(git(['log', '--format=%s', 'harness/learn-7'], repo), /unpushed lesson/);
-  const merge = git(['log', '-1', '--format=%B', 'harness/learn-7'], repo);
+  const merge = git(['log', '--merges', '-1', '--format=%B', 'harness/learn-7'], repo);
   assert.match(merge, /^merge\(harness\): main into harness\/learn-7 for #7/);
   assert.match(merge, /Harness-Version: test/);
 });
@@ -1452,6 +1454,7 @@ test('learn: a dry run leaves the local harness branch where it was', async () =
   write(repo, 'fresh.md', 'new on main\n');
   git(['add', '-A'], repo);
   git(['commit', '-m', 'main moved on'], repo);
+  git(['push', 'origin', 'main'], repo);
   const before = git(['rev-parse', 'harness/learn-7'], repo);
   let seen = null;
   t.args.dryRun = true;
@@ -1464,4 +1467,75 @@ test('learn: a dry run leaves the local harness branch where it was', async () =
   assert.strictEqual(seen, true);
   assert.strictEqual(git(['rev-parse', 'harness/learn-7'], repo), before);
   assert.deepStrictEqual(t.trello.calls.filter((c) => !['getCardComments', 'claimCard', 'releaseClaim'].includes(c[0])), []);
+});
+
+test('learn: nothing is committed or pushed when the result is not proposed, files changed or not', async () => {
+  const t = makeLearn();
+  t.args.gemini = fakeAgent([writes({
+    'rules/draft.md': 'not proposed\n',
+    '.define/result.json': '{"change":"none"}',
+  })]);
+  const result = await runLearnStage(t.args);
+  assert.deepStrictEqual(result, { status: 'learned', change: 'none' });
+  assert.ok(!git(['ls-remote', '--heads', 'origin'], t.harness.repoPath).includes('harness/learn-7'), 'no branch pushed');
+  const ahead = git(['rev-list', '--count', 'origin/main..harness/learn-7'], t.harness.repoPath).trim();
+  assert.strictEqual(ahead, '0', 'nothing committed on the local branch');
+  assert.deepStrictEqual(t.prs, []);
+  assert.ok(labels(t).includes('ai-learned'));
+});
+
+test('learn: the harness branch starts from origin/main, not from a local main ahead of it', async () => {
+  const t = makeLearn();
+  const repo = t.harness.repoPath;
+  write(repo, 'local-only.md', 'never pushed\n');
+  git(['add', '-A'], repo);
+  git(['commit', '-m', 'local only'], repo);
+  let seen = null;
+  t.args.gemini = fakeAgent([async ({ worktreePath }) => {
+    seen = fs.existsSync(path.join(worktreePath, 'local-only.md'));
+    return writes({ 'rules/new.md': 'lesson\n', '.define/result.json': '{"change":"proposed","title":"New"}' })({ worktreePath });
+  }]);
+  const result = await runLearnStage(t.args);
+  assert.deepStrictEqual(result, { status: 'learned', change: 'proposed' });
+  assert.strictEqual(seen, false);
+  const tree = git(['ls-tree', '-r', '--name-only', 'harness/learn-7'], t.harness.originPath);
+  assert.ok(tree.includes('rules/new.md'));
+  assert.ok(!tree.includes('local-only.md'));
+  assert.strictEqual(git(['log', '--format=%s', 'main..harness/learn-7'], t.harness.originPath).trim(), 'chore(harness): lesson from #7');
+  assert.strictEqual(t.prs.length, 1);
+});
+
+test('learn: a failing run pushes nothing', async () => {
+  const t = makeLearn();
+  t.args.gemini = fakeAgent([
+    async ({ worktreePath }) => {
+      await writes({ 'rules/half.md': 'half a lesson\n' })({ worktreePath });
+      return { exitCode: 1, timedOut: false };
+    },
+    async () => ({ exitCode: 1, timedOut: false }),
+  ]);
+  const result = await runLearnStage(t.args);
+  assert.strictEqual(result.status, 'failed');
+  assert.strictEqual(result.failureClass, 'agent');
+  assert.ok(labels(t).includes('ai-learn-failed'));
+  assert.ok(!git(['ls-remote', '--heads', 'origin'], t.harness.repoPath).includes('harness/learn-7'), 'no branch pushed');
+  assert.deepStrictEqual(t.prs, []);
+});
+
+test('operate: a leftover local branch on an old base diagnoses the current base', async () => {
+  const t = makeStory();
+  t.card.labels = [{ name: 'defect' }];
+  git(['branch', 'operate-7'], t.repoPath);
+  write(t.repoPath, 'fresh.md', 'only on the current base\n');
+  git(['add', '-A'], t.repoPath);
+  git(['commit', '-m', 'base moved on'], t.repoPath);
+  git(['push', 'origin', 'main'], t.repoPath);
+  let seen = null;
+  t.args.gemini = fakeAgent([async ({ worktreePath }) => {
+    seen = fs.existsSync(path.join(worktreePath, 'fresh.md'));
+    return { exitCode: 0, timedOut: false };
+  }]);
+  const result = await runOperateStage(t.args);
+  assert.deepStrictEqual(result, { status: 'diagnosed' });
+  assert.strictEqual(seen, true);
 });

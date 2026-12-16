@@ -8,53 +8,50 @@ const { RunnerState } = require('../lib/claims');
 const { runStage } = require('../lib/stage-engine');
 const { readCardEvents } = require('../lib/events');
 const { StageFailure } = require('../lib/failure');
-const { readOptionalFile, readOptionalJson } = require('./common');
+const { readOptionalFile, readOptionalJson, startFromBase } = require('./common');
 
-const AI_IDENTITY = ['-c', 'user.name=AI Agent', '-c', 'user.email=ai-agent@noreply.local'];
 const HARNESS_BASE = 'main';
 
-function mergeInProgress(gh, cwd) {
-  try {
-    gh.git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], cwd);
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
 /**
- * The harness branch starts from the current base: with nothing of its own (a leftover of an earlier
- * run) it is fast-forwarded to the base; with commits of its own they are kept and the base is merged in.
- * A dry run works on a detached HEAD, so the local branch does not move.
+ * The harness branch starts from the current `origin/main`, never from the local main:
+ * with nothing of its own it is fast-forwarded; with commits of its own they are kept and the base is
+ * merged in, the merge committed as AI Agent with the trailers. A conflict is for a person.
  */
 function bringBranchToBase({ gh, config, card, dryRun }, run) {
   const wt = run.worktrees[0];
-  if (dryRun) gh.git(['checkout', '--detach'], wt.wtPath);
-  const ahead = Number(gh.git(['rev-list', '--count', `${HARNESS_BASE}..HEAD`], wt.wtPath) || 0);
-  if (ahead === 0) {
-    gh.git(['merge', '--ff-only', HARNESS_BASE], wt.wtPath);
-    return null;
-  }
+  run.data.startHead = gh.git(['rev-parse', 'HEAD'], wt.wtPath);
+  const commitMerge = () => commitWithAiIdentity({
+    ghClient: gh,
+    worktreePath: wt.wtPath,
+    message: `merge(harness): ${HARNESS_BASE} into ${run.def.branchName} for #${card.idShort}`,
+    model: getStageModel(config, 'learn'),
+    harnessVersion: config.harnessVersion,
+    runBy: config.runBy,
+    cli: config.cli,
+  });
   try {
-    gh.git([...AI_IDENTITY, 'merge', '--no-commit', '--no-ff', HARNESS_BASE], wt.wtPath);
+    startFromBase({ gh, wt, dryRun, commitMerge });
   } catch (err) {
     throw new StageFailure({
       failureClass: 'needs-human',
-      cause: `the unpushed work on ${run.def.branchName} does not merge with ${HARNESS_BASE}`,
+      cause: `the unpushed work on ${run.def.branchName} does not merge with origin/${HARNESS_BASE}`,
       output: err.message || String(err),
     });
   }
-  if (mergeInProgress(gh, wt.wtPath)) {
-    commitWithAiIdentity({
-      ghClient: gh,
-      worktreePath: wt.wtPath,
-      message: `merge(harness): ${HARNESS_BASE} into ${run.def.branchName} for #${card.idShort}`,
-      model: getStageModel(config, 'learn'),
-      harnessVersion: config.harnessVersion,
-      runBy: config.runBy,
-      cli: config.cli,
-    });
-  }
+  return null;
+}
+
+/**
+ * Only a proposal is kept. Otherwise nothing of the run is committed or pushed: the worktree is
+ * detached at the base (so the engine has nothing to push) and the branch goes back to where it was.
+ */
+function keepOnlyProposal({ gh, dryRun }, run) {
+  if (dryRun) return null;
+  const result = readOptionalJson(path.join(run.worktreePath, '.define/result.json'));
+  if (result && result.change === 'proposed') return null;
+  const wt = run.worktrees[0];
+  gh.git(['checkout', '--detach', `origin/${HARNESS_BASE}`], wt.wtPath);
+  gh.git(['branch', '-f', run.def.branchName, run.data.startHead], wt.wtPath);
   return null;
 }
 
@@ -88,7 +85,9 @@ async function runLearnStage({
     branchName,
     storySlug: '',
     worktreeName: `${card.idShort}-learn`,
-    fromOrigin: false,
+    fromOrigin: true,
+    // Only a proposal reaches the kit's origin, never the work of a failed run.
+    pushOnFailure: false,
     preflight: null,
     steps: [
       { type: 'runner', name: 'base', run: (run) => bringBranchToBase({ gh, config, card, dryRun }, run) },
@@ -112,6 +111,7 @@ async function runLearnStage({
           'history.json': readCardEvents(config.logDir, card.idShort),
         }),
       },
+      { type: 'runner', name: 'keep-proposal', run: (run) => keepOnlyProposal({ gh, dryRun }, run) },
     ],
     nextOnFailure: 'Read the log, then remove the `ai-learn-failed` label to run Learn again.',
     onSuccess: async (run) => {
@@ -120,7 +120,7 @@ async function runLearnStage({
       const commentText = readOptionalFile(path.join(worktreePath, '.define/comment.md')) ||
         `**AI Agent — Learn (#${card.idShort})**\n\nLesson recorded.`;
 
-      const ahead = Number(gh.git(['rev-list', '--count', `${HARNESS_BASE}..HEAD`], worktreePath) || 0);
+      const ahead = Number(gh.git(['rev-list', '--count', `origin/${HARNESS_BASE}..HEAD`], worktreePath) || 0);
       if (result.change === 'proposed' && ahead > 0) {
         const mrBody = readOptionalFile(path.join(worktreePath, '.define/mr.md')) || commentText;
         gh.ensurePullRequest({

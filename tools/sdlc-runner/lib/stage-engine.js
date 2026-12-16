@@ -788,14 +788,17 @@ async function execute(run) {
   } catch (err) {
     failure = toFailure(err);
     abortMerges(run);
-    salvagePartialWork(run);
+    // `pushOnFailure: false`: a failed stage commits no partial work and pushes nothing.
+    if (def.pushOnFailure !== false) salvagePartialWork(run);
   }
 
-  try {
-    pushWork(run);
-  } catch (err) {
-    priv(run).pushError = err.message || String(err);
-    priv(run).keepWorktree = true;
+  if (!failure || def.pushOnFailure !== false) {
+    try {
+      pushWork(run);
+    } catch (err) {
+      priv(run).pushError = err.message || String(err);
+      priv(run).keepWorktree = true;
+    }
   }
   if (!failure && priv(run).pushError) {
     failure = new StageFailure({ failureClass: 'harness', cause: `push failed: ${priv(run).pushError}` });

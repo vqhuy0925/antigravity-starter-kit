@@ -93,15 +93,6 @@ function errorText(err) {
   return err && err.message ? err.message : String(err);
 }
 
-/** Keep the cards of this poll in step with a label the pre-pass changed on Trello. */
-function dropLocalLabel(card, name) {
-  card.labels = (card.labels || []).filter((l) => l.name !== name);
-}
-
-function addLocalLabel(card, name) {
-  if (!hasLabel(card, name)) card.labels = [...(card.labels || []), { name }];
-}
-
 function labelColor(name) {
   if (name.startsWith(BLOCKED_PREFIX)) return 'orange';
   if (name === 'released') return 'green';
@@ -183,7 +174,6 @@ async function prePass({ config, trello, gh, state, runCmd, dryRun, cardsByList 
       if (!dryRun) {
         for (const label of report.labels || []) {
           await trello.addLabelToCard(report.cardId, label, labelColor(label));
-          addLocalLabel(card, label);
         }
         if (report.comment) await trello.addComment(report.cardId, report.comment);
         state.clearPendingReport(report.cardId);
@@ -200,7 +190,6 @@ async function prePass({ config, trello, gh, state, runCmd, dryRun, cardsByList 
       const released = await releaseStaleClaims({ trello, cards: [card], state, lockMinutes: config.lockMinutes || 60, dryRun });
       for (const { stage } of released) {
         if (!dryRun) {
-          dropLocalLabel(card, `ai-working:${stage}`);
           try {
             appendCardEvent(config.logDir, card.idShort, { stage: 'pre-pass', name: 'claim-released', result: stage });
           } catch (_) {
@@ -235,7 +224,6 @@ async function prePass({ config, trello, gh, state, runCmd, dryRun, cardsByList 
           throw new Error(`could not remove the label ${label}`);
         }
         state.clearBlocked(card.id);
-        dropLocalLabel(card, label);
       }
       note('unblocked', card, { label });
       if (greens && !dryRun) {
@@ -264,15 +252,14 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
   const limit = config.maxIssuesPerRun;
   const runnerState = state || (config.logDir ? new RunnerState({ logDir: config.logDir }) : null);
 
-  // The cards of every configured list, fetched once; the queue below reuses them.
-  const listCache = new Map();
-  for (const name of new Set(Object.values(lists).filter(Boolean))) {
-    listCache.set(name, (await trello.getCardsInList(name)) || []);
-  }
-
+  // The pre-pass looks at the cards of every configured list.
   let skip = new Set();
   if (runnerState) {
-    const pre = await prePass({ config, trello, gh, state: runnerState, runCmd, dryRun, cardsByList: listCache });
+    const allCards = new Map();
+    for (const name of new Set(Object.values(lists).filter(Boolean))) {
+      allCards.set(name, (await trello.getCardsInList(name)) || []);
+    }
+    const pre = await prePass({ config, trello, gh, state: runnerState, runCmd, dryRun, cardsByList: allCards });
     summary.push(...pre.summary);
     skip = pre.skip;
   }
@@ -348,13 +335,17 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
     ...(config.learnEnabled ? [{ list: lists.done, fn: runLearnStage, stage: 'learn' }] : []),
   ];
 
+  // The pre-pass may have run for minutes and step 0 changed labels: the queue fetches the lists again,
+  // once each in this cycle (several stages may share "Doing").
+  const listCache = new Map();
   const seenCardIds = new Set();
   const stageDeps = { config, trello, gh, gemini, telegram, dryRun, state: runnerState, ...(runCmd ? { runCmd } : {}) };
 
   for (const item of queue) {
     if (processed >= limit) break;
     if (!item.list) continue;
-    const cards = listCache.get(item.list) || [];
+    if (!listCache.has(item.list)) listCache.set(item.list, (await trello.getCardsInList(item.list)) || []);
+    const cards = listCache.get(item.list);
     for (const card of cards) {
       if (processed >= limit) break;
       if (seenCardIds.has(card.id)) continue;
