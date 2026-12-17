@@ -99,9 +99,24 @@ class TrelloClient {
     return created;
   }
 
+  /**
+   * Add a label. When the add fails, the card's labels are read: a label already on the card is done
+   * (whatever Trello answers for a second add); otherwise, or when the read fails too, the add's error.
+   */
   async addLabelToCard(cardId, labelName, color = 'sky') {
     const label = await this.ensureLabel(labelName, color);
-    await this.request('POST', `/cards/${cardId}/idLabels`, { value: label.id });
+    try {
+      await this.request('POST', `/cards/${cardId}/idLabels`, { value: label.id });
+    } catch (err) {
+      let onCard = false;
+      try {
+        const card = await this.request('GET', `/cards/${cardId}`, { fields: 'idLabels' });
+        onCard = Boolean(card && Array.isArray(card.idLabels) && card.idLabels.includes(label.id));
+      } catch (_) {
+        // The add's own error is the one to report.
+      }
+      if (!onCard) throw err;
+    }
     return label;
   }
 

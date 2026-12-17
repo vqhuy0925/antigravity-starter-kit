@@ -132,6 +132,38 @@ test('TrelloClient claims cards, uploads attachments, extracts project, and dete
   ]), true);
 });
 
+test('TrelloClient.addLabelToCard: a refused add of a label the card already has counts as done', async () => {
+  /** A board with one label; `onCard` says whether the card carries it; the add is always refused. */
+  const board = (onCard, readFails = false) => {
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+      const u = new URL(url);
+      calls.push(`${opts.method} ${u.pathname}`);
+      if (u.pathname.endsWith('/boards/b1/labels')) return { ok: true, json: async () => [{ id: 'lbl9', name: 'ai-build-failed' }] };
+      if (opts.method === 'POST' && u.pathname.endsWith('/cards/c1/idLabels')) {
+        return { ok: false, status: 400, text: async () => 'that label is already on the card' };
+      }
+      if (opts.method === 'GET' && u.pathname.endsWith('/cards/c1')) {
+        if (readFails) return { ok: false, status: 500, text: async () => 'down' };
+        return { ok: true, json: async () => ({ id: 'c1', idLabels: onCard ? ['lbl1', 'lbl9'] : ['lbl1'] }) };
+      }
+      return { ok: false, status: 404, text: async () => 'unexpected' };
+    };
+    return { calls, client: new TrelloClient({ apiKey: 'k', token: 't', boardId: 'b1', fetchImpl }) };
+  };
+
+  const already = board(true);
+  const label = await already.client.addLabelToCard('c1', 'ai-build-failed', 'red');
+  assert.strictEqual(label.id, 'lbl9');
+  assert.ok(already.calls.includes('GET /1/cards/c1'), already.calls.join('\n'));
+
+  const missing = board(false);
+  await assert.rejects(missing.client.addLabelToCard('c1', 'ai-build-failed', 'red'), /idLabels failed \(400\): that label is already on the card/);
+
+  const unreadable = board(true, true);
+  await assert.rejects(unreadable.client.addLabelToCard('c1', 'ai-build-failed', 'red'), /idLabels failed \(400\)/);
+});
+
 test('verifyWorktreeRails enforces stage boundaries (including Java tests) and blocks secrets', () => {
   const dir = makeTempDir();
   fs.mkdirSync(path.join(dir, 'docs/stories/1-login'), { recursive: true });
