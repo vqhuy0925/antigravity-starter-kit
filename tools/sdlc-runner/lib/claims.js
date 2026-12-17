@@ -39,6 +39,7 @@ class RunnerState {
     return {
       claims: data.claims && typeof data.claims === 'object' ? data.claims : {},
       blocked: data.blocked && typeof data.blocked === 'object' ? data.blocked : {},
+      lastBlocked: data.lastBlocked && typeof data.lastBlocked === 'object' ? data.lastBlocked : {},
       pendingReports: data.pendingReports && typeof data.pendingReports === 'object' ? data.pendingReports : {},
     };
   }
@@ -71,8 +72,13 @@ class RunnerState {
     return this.now() - record.at > lockMinutes * 60 * 1000;
   }
 
-  setBlocked(cardId, { label, stage, detail, repos = [] }) {
-    this._update((d) => { d.blocked[cardId] = { label, stage, detail, repos }; });
+  /**
+   * `key` (class and cause without time stamps), `at` (when it blocked) and `repeats` (how often in a
+   * row for that key) let the runner see a repeat after it unblocked the card.
+   */
+  setBlocked(cardId, { label, stage, detail, repos = [], key, at, repeats }) {
+    const extra = key === undefined ? {} : { key, at, repeats: repeats || 0 };
+    this._update((d) => { d.blocked[cardId] = { label, stage, detail, repos, ...extra }; });
   }
 
   getBlocked(cardId) {
@@ -81,6 +87,29 @@ class RunnerState {
 
   clearBlocked(cardId) {
     this._update((d) => { delete d.blocked[cardId]; });
+  }
+
+  /** The runner unblocked the card: the block is remembered as the last one, so a repeat is known. */
+  releaseBlocked(cardId) {
+    this._update((d) => {
+      const record = d.blocked[cardId];
+      delete d.blocked[cardId];
+      if (record && record.key !== undefined) d.lastBlocked[cardId] = record;
+    });
+  }
+
+  getLastBlocked(cardId) {
+    return this._load().lastBlocked[cardId] || null;
+  }
+
+  /** Forget the block and the last one (a person removed the label, or the stage ended otherwise). */
+  forgetBlocked(cardId) {
+    const data = this._load();
+    if (!data.blocked[cardId] && !data.lastBlocked[cardId]) return;
+    this._update((d) => {
+      delete d.blocked[cardId];
+      delete d.lastBlocked[cardId];
+    });
   }
 
   /** One report per card: a newer one keeps its own comment and the labels of both, so no label is lost. */

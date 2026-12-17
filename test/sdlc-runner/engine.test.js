@@ -131,6 +131,41 @@ test('preflight red blocks without an agent run', async () => {
   assert.ok(!fs.existsSync(t.worktreePath), 'no worktree directory left');
 });
 
+test('stage preflight checks that git, gh and the agent CLI can start; one that cannot blocks without a run', async () => {
+  const commands = [];
+  const t = makeDef({
+    runCmd: async (command) => {
+      commands.push(command);
+      return command === 'agy --version'
+        ? { ok: false, startFailed: true, exitCode: 9009, stdout: '', stderr: "'agy' is not recognized" }
+        : { ok: true, exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+  t.def.preflight = 'repo';
+  t.def.steps = [agentStep()];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.failureClass, 'environment');
+  assert.match(result.error, /agy/);
+  assert.deepStrictEqual(commands, ['git --version', 'gh --version', 'agy --version']);
+  assert.strictEqual(t.agent.calls.length, 0);
+  assert.ok(!fs.existsSync(t.worktreePath), 'no worktree');
+});
+
+test('a blocked card that blocks again for the same cause gets the label and no second comment', async () => {
+  const t = makeDef({ repo: { setupCommand: 'setup' }, runCmd: async () => ({ ok: false, exitCode: 2, stdout: 'no keys', stderr: '' }) });
+  t.def.steps = [agentStep()];
+  await runStage(t.def);
+  assert.strictEqual(commentCalls(t.trello).length, 1);
+  // The pre-pass unblocks it; the stage runs again and blocks for the same reason.
+  t.state.releaseBlocked(t.card.id);
+  const again = await runStage(t.def);
+  assert.strictEqual(again.status, 'blocked');
+  assert.deepStrictEqual(labelCalls(t.trello).filter((l) => l === 'ai-blocked:env').length, 2);
+  assert.strictEqual(commentCalls(t.trello).length, 1);
+  assert.strictEqual(t.state.getBlocked(t.card.id).repeats, 1);
+});
+
 test('dryRun pushes nothing and writes nothing to Trello', async () => {
   const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })] });
   t.def.ctx.dryRun = true;

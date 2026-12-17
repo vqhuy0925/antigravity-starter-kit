@@ -108,9 +108,18 @@ function preflightSets(record) {
   return record.stage === 'deploy' || record.stage === 'release' ? ['deploy'] : ['repo'];
 }
 
+const MAX_BACKOFF_MS = 6 * 60 * 60 * 1000;
+
+/** How long a card that blocked `repeats` times in a row for the same cause waits before the next try. */
+function backoffMs(config, repeats) {
+  const intervalMs = (Number(config.pollIntervalMinutes) || 15) * 60 * 1000;
+  return Math.min(intervalMs * 2 ** repeats, MAX_BACKOFF_MS);
+}
+
 async function environmentGreen({ config, proj, record, runCmd }) {
   for (const set of preflightSets(record)) {
-    const res = await runPreflight({ config, proj, set, runCmd });
+    // The stages behind the repo set start git, gh and the agent CLI: those are measured too.
+    const res = await runPreflight({ config, proj, set, runCmd, tools: set === 'repo' });
     if (!res.ok) return false;
   }
   return true;
@@ -207,11 +216,25 @@ async function prePass({ config, trello, gh, state, runCmd, dryRun, cardsByList 
   for (const card of cards) {
     if (skip.has(card.id)) continue;
     const label = BLOCKED_LABELS.find((name) => hasLabel(card, name));
-    if (!label) continue;
+    if (!label) {
+      // A person removed the label by hand: the runner forgets the block and its repeats.
+      if (!dryRun) {
+        try {
+          if (state.getBlocked(card.id)) state.forgetBlocked(card.id);
+        } catch (err) {
+          note('error', card, { error: errorText(err) });
+        }
+      }
+      continue;
+    }
     try {
       const proj = getProjectConfig(config, getCardProject(card, config.defaultProject));
       const stored = state.getBlocked(card.id);
       const record = stored && stored.label === label ? stored : null;
+      // The same cause again: not before min(pollInterval x 2^repeats, 6 hours) since that block.
+      if (record && record.repeats > 0 && typeof record.at === 'number' && state.now() - record.at < backoffMs(config, record.repeats)) {
+        continue;
+      }
       let greens = null;
       if (label === 'ai-blocked:env') {
         if (!(await environmentGreen({ config, proj, record, runCmd }))) continue;
@@ -223,7 +246,7 @@ async function prePass({ config, trello, gh, state, runCmd, dryRun, cardsByList 
         if ((await trello.removeLabelFromCard(card.id, label)) === false) {
           throw new Error(`could not remove the label ${label}`);
         }
-        state.clearBlocked(card.id);
+        state.releaseBlocked(card.id);
       }
       note('unblocked', card, { label });
       if (greens && !dryRun) {
@@ -356,7 +379,8 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
 
       seenCardIds.add(card.id);
       const res = await item.fn({ card, ...stageDeps });
-      if (res && res.status !== 'waiting' && res.status !== 'skipped') {
+      // A blocked result does not count: cards that keep blocking would otherwise starve the queue.
+      if (res && res.status !== 'waiting' && res.status !== 'skipped' && res.status !== 'blocked') {
         processed += 1;
       }
       summary.push({ stage: item.stage, card: card.idShort, ...res });

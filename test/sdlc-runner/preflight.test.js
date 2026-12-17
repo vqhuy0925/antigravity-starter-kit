@@ -63,6 +63,19 @@ test('runPreflight deploy set uses repoPath for a single repository and includes
   assert.strictEqual(res.failures[0].name, 'requires.node');
 });
 
+test('runPreflight with tools checks that git, gh and the configured agent CLI can start', async () => {
+  const proj = { repoPath: '/single', preflight: [{ name: 'x', command: 'cmd-ok' }] };
+  const config = { requires: {}, gitBin: 'git', ghBin: 'C:\\Program Files\\gh\\gh.exe', cli: 'gemini', cliBin: 'gemini' };
+  const { runCmd, calls } = fakeRunner({ 'gemini --version': { ok: false, startFailed: true, exitCode: 127, stdout: '', stderr: 'gemini: not found' } });
+  const res = await runPreflight({ config, proj, set: 'repo', runCmd, tools: true });
+  assert.deepStrictEqual(calls.map((c) => c.command), ['git --version', '"C:\\Program Files\\gh\\gh.exe" --version', 'gemini --version', 'cmd-ok']);
+  assert.deepStrictEqual(res.failures, [{ name: 'gemini', detail: 'gemini: not found' }]);
+
+  const plain = fakeRunner();
+  await runPreflight({ config, proj, set: 'repo', runCmd: plain.runCmd });
+  assert.deepStrictEqual(plain.calls.map((c) => c.command), ['cmd-ok'], 'without tools: only the entries');
+});
+
 test('runDoctor returns false when a requires entry is not met', async () => {
   const config = {
     cli: 'agy', agyBin: 'node', gitBin: 'node', ghBin: 'node',

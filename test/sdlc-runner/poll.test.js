@@ -231,6 +231,112 @@ test('poll: the release and deploy stages are checked with deployPreflight, the 
   assert.ok(t.state.getBlocked('c3'));
 });
 
+// ---- a cause preflight does not measure (final review F2) ---------------------------------------
+
+const MINUTE = 60 * 1000;
+const blockedLabels = (t, id) => calls(t, 'addLabelToCard', id).filter((c) => c[2] === 'ai-blocked:env').length;
+
+test('poll: a card that blocks again for the same cause gets its label back without a comment and waits longer each time', async () => {
+  let clock = 1000 * MINUTE;
+  const c1 = card('c1', 1);
+  const t = makePoll({ cards: { Specified: [c1] }, project: { setupCommand: 'setup' }, stateOpts: { now: () => clock } });
+  t.red.add('setup');
+
+  await t.poll();
+  assert.strictEqual(calls(t, 'addComment', 'c1').length, 1);
+  assert.strictEqual(blockedLabels(t, 'c1'), 1);
+  assert.strictEqual(t.state.getBlocked('c1').repeats, 0);
+
+  // Preflight is green, so the pre-pass unblocks; setup is red again for the same reason.
+  await t.poll();
+  assert.strictEqual(calls(t, 'removeLabelFromCard', 'c1').length, 1);
+  assert.strictEqual(calls(t, 'claimCard').length, 2);
+  assert.strictEqual(blockedLabels(t, 'c1'), 2, 'the label is back');
+  assert.strictEqual(calls(t, 'addComment', 'c1').length, 1, 'no second comment for the same cause');
+  assert.strictEqual(t.state.getBlocked('c1').repeats, 1);
+
+  // A repeat waits pollInterval x 2^repeats (15 x 2 = 30 minutes) before the next try.
+  clock += 29 * MINUTE;
+  await t.poll();
+  assert.strictEqual(calls(t, 'removeLabelFromCard', 'c1').length, 1, 'not unblocked during the back-off');
+  assert.strictEqual(calls(t, 'claimCard').length, 2);
+
+  clock += 1 * MINUTE;
+  await t.poll();
+  assert.strictEqual(calls(t, 'removeLabelFromCard', 'c1').length, 2);
+  assert.strictEqual(calls(t, 'addComment', 'c1').length, 1);
+  assert.strictEqual(t.state.getBlocked('c1').repeats, 2);
+
+  // A changed cause is reported again and starts the count anew.
+  clock += 60 * MINUTE;
+  t.red.delete('setup');
+  t.startFails.add('setup');
+  await t.poll();
+  assert.strictEqual(calls(t, 'removeLabelFromCard', 'c1').length, 3);
+  const posted = calls(t, 'addComment', 'c1');
+  assert.strictEqual(posted.length, 2);
+  assert.match(posted[1][2], /could not start/);
+  assert.strictEqual(t.state.getBlocked('c1').repeats, 0);
+});
+
+test('poll: the back-off never waits longer than six hours', async () => {
+  let clock = 1000 * MINUTE;
+  const c1 = card('c1', 1, ['ai-blocked:env']);
+  const t = makePoll({ cards: { Idea: [c1] }, stateOpts: { now: () => clock } });
+  t.state.setBlocked('c1', { label: 'ai-blocked:env', stage: 'define', detail: 'x', key: 'environment: x', at: clock, repeats: 10 });
+  clock += 6 * 60 * MINUTE - 1;
+  await t.poll();
+  assert.deepStrictEqual(calls(t, 'removeLabelFromCard', 'c1'), []);
+  clock += 1;
+  await t.poll();
+  assert.deepStrictEqual(calls(t, 'removeLabelFromCard', 'c1'), [['removeLabelFromCard', 'c1', 'ai-blocked:env']]);
+});
+
+test('poll: a person removing the blocked label by hand resets what the runner remembers', async () => {
+  let clock = 1000 * MINUTE;
+  const c1 = card('c1', 1);
+  const t = makePoll({ cards: { Specified: [c1] }, project: { setupCommand: 'setup' }, stateOpts: { now: () => clock } });
+  t.red.add('setup');
+  await t.poll();
+  await t.poll();
+  assert.strictEqual(t.state.getBlocked('c1').repeats, 1);
+  assert.strictEqual(calls(t, 'addComment', 'c1').length, 1);
+
+  // The person takes the label off during the back-off: the card runs at once and is reported anew.
+  t.cards.Specified[0].labels = [];
+  await t.poll();
+  assert.strictEqual(calls(t, 'claimCard').length, 3);
+  assert.strictEqual(calls(t, 'addComment', 'c1').length, 2);
+  assert.strictEqual(t.state.getBlocked('c1').repeats, 0);
+});
+
+test('poll: a blocked result does not count toward maxIssuesPerRun', async () => {
+  const c1 = card('c1', 1);
+  const c2 = card('c2', 2);
+  const t = makePoll({ cards: { Specified: [c1, c2] }, project: { setupCommand: 'setup' } });
+  t.config.maxIssuesPerRun = 1;
+  t.red.add('setup');
+  const summary = await t.poll();
+  assert.deepStrictEqual(calls(t, 'claimCard').map((c) => c[1].id), ['c1', 'c2']);
+  assert.deepStrictEqual(summary.filter((s) => s.stage === 'build').map((s) => s.status), ['blocked', 'blocked']);
+});
+
+test('poll: an env-blocked card stays blocked while the agent CLI cannot start', async () => {
+  const c1 = card('c1', 1, ['ai-blocked:env']);
+  const t = makePoll({ cards: { Idea: [c1] } });
+  t.state.setBlocked('c1', { label: 'ai-blocked:env', stage: 'build', detail: 'agent CLI (agy) could not start for build' });
+  t.startFails.add('agy --version');
+  await t.poll();
+  assert.deepStrictEqual(calls(t, 'removeLabelFromCard'), []);
+  assert.deepStrictEqual(calls(t, 'claimCard'), []);
+  assert.ok(t.commands.some((c) => c.command === 'git --version'));
+  assert.ok(t.commands.some((c) => c.command === 'gh --version'));
+
+  t.startFails.delete('agy --version');
+  await t.poll();
+  assert.deepStrictEqual(calls(t, 'removeLabelFromCard', 'c1'), [['removeLabelFromCard', 'c1', 'ai-blocked:env']]);
+});
+
 test('poll: a base-red card without a record is checked in every repository of its project', async () => {
   const c1 = card('c1', 1, ['ai-blocked:base-red']);
   const t = makePoll({ cards: { Staging: [c1] }, repoKeys: ['api', 'ui'] });

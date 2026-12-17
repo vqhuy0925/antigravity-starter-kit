@@ -36,8 +36,30 @@ function checkRequires(requires, { nodeVersion = process.versions.node } = {}) {
   return failures;
 }
 
-/** Every entry of a set with its result: [{ name, ok, detail }]. */
-async function collectPreflight({ config, proj, set, runCmd = runShellCommand, nodeVersion }) {
+function quoteBin(bin) {
+  const text = String(bin);
+  return /\s/.test(text) && !/^".*"$/.test(text) ? `"${text}"` : text;
+}
+
+/**
+ * The tools every stage needs, as `doctor` names them: git, gh and the configured agent CLI, each
+ * started with `--version` (only whether it can start; `doctor` also checks the gh login).
+ */
+function toolChecks(config) {
+  const cli = config.cli || 'agy';
+  const cliBin = config.cliBin || (cli === 'gemini' ? config.geminiBin : config.agyBin) || cli;
+  return [
+    { name: 'git', bin: config.gitBin || 'git' },
+    { name: 'gh', bin: config.ghBin || 'gh' },
+    { name: cli, bin: cliBin },
+  ].map((t) => ({ name: t.name, command: `${quoteBin(t.bin)} --version`, cwd: process.cwd() }));
+}
+
+/**
+ * Every entry of a set with its result: [{ name, ok, detail }]. `tools`: the tool checks first, for
+ * the stage preflight and the pre-pass (spec 4.1: the doctor checks run before each stage).
+ */
+async function collectPreflight({ config, proj, set, runCmd = runShellCommand, nodeVersion, tools = false }) {
   const requires = (config && config.requires) || {};
   const entries = [];
   const failedRequires = new Map(checkRequires(requires, nodeVersion ? { nodeVersion } : {}).map((f) => [f.name, f.detail]));
@@ -46,7 +68,7 @@ async function collectPreflight({ config, proj, set, runCmd = runShellCommand, n
     entries.push({ name, ok: !failedRequires.has(name), detail: failedRequires.get(name) || '' });
   }
 
-  const commands = [];
+  const commands = tools ? toolChecks(config || {}) : [];
   if (set === 'deploy') {
     const cwd = proj.deployRepo && proj.repos && proj.repos[proj.deployRepo]
       ? proj.repos[proj.deployRepo].repoPath

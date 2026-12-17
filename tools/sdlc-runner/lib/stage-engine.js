@@ -210,7 +210,7 @@ async function checkPreflight(run) {
   if (!def.preflight) return;
   const startedAt = now(run);
   const { config, runCmd } = def.ctx;
-  const res = await runPreflight({ config, proj: def.proj, set: def.preflight, runCmd });
+  const res = await runPreflight({ config, proj: def.proj, set: def.preflight, runCmd, tools: true });
   logEvent(run, 'preflight', res.ok ? 'green' : 'red', startedAt);
   if (res.ok) return;
   throw new StageFailure({
@@ -805,7 +805,17 @@ function buildComment(run, failure) {
   return comment;
 }
 
-/** Point 7: labels, the comment (not twice), blocked state; a Trello error stores a pending report. */
+/** What makes two blocks the same: the class and the cause, without any time stamp in it. */
+function blockKey(failureClass, cause) {
+  const plain = String(cause || '').replace(/\d{4}-\d{2}-\d{2}T\d{2}[:-]\d{2}[:-]\d{2}(?:[.-]\d+)?Z?/g, '<time>');
+  return `${failureClass}: ${plain}`;
+}
+
+/**
+ * Point 7: labels, the comment (not twice), blocked state; a Trello error stores a pending report.
+ * A card the pre-pass unblocked that blocks again for the same class and cause gets its label back
+ * and no comment (spec 4.1); `repeats` counts it for the pre-pass back-off.
+ */
 async function reportFailure(run, failure) {
   const { def } = run;
   const { card, trello, state, dryRun } = def.ctx;
@@ -816,16 +826,32 @@ async function reportFailure(run, failure) {
 
   const label = failureLabel(def.name, failureClass);
   const comment = buildComment(run, failure);
-  if (blocked) state.setBlocked(card.id, { label, stage: def.name, detail: failure.cause, repos: failure.repos || [] });
+  let repeat = false;
+  if (blocked) {
+    const key = blockKey(failureClass, failure.cause);
+    const last = typeof state.getLastBlocked === 'function' ? state.getLastBlocked(card.id) : null;
+    repeat = Boolean(last && last.label === label && last.key === key);
+    state.setBlocked(card.id, {
+      label,
+      stage: def.name,
+      detail: failure.cause,
+      repos: failure.repos || [],
+      key,
+      at: typeof state.now === 'function' ? state.now() : Date.now(),
+      repeats: repeat ? (last.repeats || 0) + 1 : 0,
+    });
+  }
   try {
     await trello.addLabelToCard(card.id, label, blocked ? 'orange' : 'red');
-    const comments = (await trello.getCardComments(card.id)) || [];
-    const newestAi = comments.find((c) => String(c.text || '').startsWith(AI_COMMENT_PREFIX));
-    if (!newestAi || String(newestAi.text).trim() !== comment.trim()) {
-      await trello.addComment(card.id, comment);
+    if (!repeat) {
+      const comments = (await trello.getCardComments(card.id)) || [];
+      const newestAi = comments.find((c) => String(c.text || '').startsWith(AI_COMMENT_PREFIX));
+      if (!newestAi || String(newestAi.text).trim() !== comment.trim()) {
+        await trello.addComment(card.id, comment);
+      }
     }
   } catch (_) {
-    state.addPendingReport(card.id, { labels: [label], comment });
+    state.addPendingReport(card.id, { labels: [label], comment: repeat ? null : comment });
   }
   return result;
 }
@@ -943,6 +969,14 @@ async function runStage(def) {
     result = { status: 'failed', failureClass: 'harness', error: err.message || String(err) };
   } finally {
     await cleanup(run);
+  }
+  // A stage that ran and did not block ends any run of blocks: a later block is reported anew.
+  if (!dryRun && result.status !== 'blocked' && result.status !== 'skipped' && typeof state.forgetBlocked === 'function') {
+    try {
+      state.forgetBlocked(card.id);
+    } catch (_) {
+      // Only the next repeat's comment depends on it.
+    }
   }
   logEvent(run, 'outcome', outcomeName(result), startedAt);
   return result;

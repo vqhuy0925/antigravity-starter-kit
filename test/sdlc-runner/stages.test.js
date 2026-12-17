@@ -810,7 +810,8 @@ test('verify: e2e-all runs with the gate environment before the review', async (
   };
   const result = await runVerifyStage(t.args);
   assert.strictEqual(result.status, 'verified');
-  assert.deepStrictEqual(order, ['chk', 'e2e', 'review']);
+  // The stage preflight first checks that git, gh and the agent CLI start (final review F2).
+  assert.deepStrictEqual(order, ['git --version', 'gh --version', 'agy --version', 'chk', 'e2e', 'review']);
   const e2e = t.commands.find((c) => c.command === 'e2e');
   const evidenceDir = path.join(t.worktreePath, '.define', 'evidence');
   assert.deepStrictEqual(e2e.env, { CI: '1', SDLC_CARD: '7', SDLC_STORY_SLUG: '7-add-login', SDLC_EVIDENCE_DIR: evidenceDir });
