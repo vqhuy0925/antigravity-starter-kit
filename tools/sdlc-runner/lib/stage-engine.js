@@ -254,6 +254,85 @@ async function prepareWorkspace(run) {
   }
 }
 
+function revOrNull(gh, wt, rev) {
+  try {
+    return gh.git(['rev-parse', '-q', '--verify', rev], wt.wtPath) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** HEAD and the merge in progress (or null) of each worktree, before an agent runs. */
+function recordHeads(run) {
+  const { gh } = run.def.ctx;
+  const heads = new Map();
+  for (const wt of run.worktrees) {
+    heads.set(wt.key, { head: revOrNull(gh, wt, 'HEAD'), mergeHead: revOrNull(gh, wt, 'MERGE_HEAD') });
+  }
+  return heads;
+}
+
+/** Nothing of this run is pushed: the worktree is kept and the comment says why. */
+function holdPush(run, why) {
+  const p = priv(run);
+  p.noPush = why;
+  p.keepWorktree = true;
+}
+
+/**
+ * The runner commits, never the agent (spec 3.5): a commit the agent made is undone with
+ * `reset --mixed`, so what it held stays in the tree and is judged by rails, the secret scan and the
+ * protected-path check like any other change. A merge in progress before the run that the agent
+ * committed is put back in progress (`reset --soft` keeps the resolved index). HEAD moved with a merge
+ * of the agent's own in progress, or an undo that fails, stops the stage and pushes nothing.
+ */
+function undoAgentCommits(run, heads) {
+  const { gh } = run.def.ctx;
+  for (const wt of run.worktrees) {
+    const before = heads.get(wt.key);
+    if (!before || !before.head) continue;
+    const head = revOrNull(gh, wt, 'HEAD');
+    if (head === before.head) continue;
+    const mergeNow = revOrNull(gh, wt, 'MERGE_HEAD');
+    if (mergeNow) {
+      holdPush(run, `the agent committed and left a merge in progress in ${wt.key}`);
+      throw new StageFailure({
+        failureClass: 'needs-human',
+        cause: `the agent committed in ${wt.key} and left a merge in progress; nothing was pushed`,
+      });
+    }
+    try {
+      if (before.mergeHead) {
+        gh.git(['reset', '-q', '--soft', before.head], wt.wtPath);
+        const mergeHeadFile = path.resolve(wt.wtPath, gh.git(['rev-parse', '--git-path', 'MERGE_HEAD'], wt.wtPath));
+        fs.writeFileSync(mergeHeadFile, `${before.mergeHead}\n`);
+      } else {
+        gh.git(['reset', '-q', '--mixed', before.head], wt.wtPath);
+      }
+    } catch (err) {
+      holdPush(run, `the commits the agent made in ${wt.key} could not be undone`);
+      throw new StageFailure({
+        failureClass: 'harness',
+        cause: `the commits the agent made in ${wt.key} could not be undone: ${err.message || err}`,
+      });
+    }
+  }
+}
+
+/** `runAgent`, then whatever the agent committed is undone, whether the run succeeded or not. */
+async function runAgentUncommitted(run, args) {
+  const heads = recordHeads(run);
+  let res;
+  try {
+    res = await runAgent(run, args);
+  } catch (err) {
+    undoAgentCommits(run, heads);
+    throw err;
+  }
+  undoAgentCommits(run, heads);
+  return res;
+}
+
 /** Run the agent CLI; a non-zero exit or a timeout gets one more run, then class agent. */
 async function runAgent(run, { stage, skill, files, timeoutMinutes }) {
   const { gemini, card, config } = run.def.ctx;
@@ -299,7 +378,7 @@ async function runAgentStep(run, step) {
   const snap = captureTree(run);
   run.snapshot = snap.hashes;
   if (!step.readOnly) priv(run).pending = { snap, stage: step.stage };
-  const res = await runAgent(run, {
+  const res = await runAgentUncommitted(run, {
     stage: step.stage, skill: step.skill, files: step.files ? step.files(run) : {}, timeoutMinutes: step.timeoutMinutes,
   });
   const changed = changesSince(run, snap);
@@ -527,7 +606,7 @@ async function repairGate(run, redIndex, failure) {
     const snap = base || captureTree(run);
     run.snapshot = snap.hashes;
     priv(run).pending = { snap, stage: railsStage };
-    const res = await runAgent(run, {
+    const res = await runAgentUncommitted(run, {
       stage: 'repair',
       skill: 'sdlc-repair',
       files: { 'failure.md': failureText(current), 'context.json': repairContext(run) },
@@ -618,7 +697,7 @@ async function runSteps(run) {
 /** Point 5: push every repository whose branch has commits no remote branch has. A failure keeps the worktree. */
 function pushWork(run) {
   const { gh, dryRun } = run.def.ctx;
-  if (dryRun) return;
+  if (dryRun || priv(run).noPush) return;
   for (const wt of run.worktrees) {
     try {
       const ahead = Number(gh.git(['rev-list', '--count', 'HEAD', '--not', '--remotes=origin'], wt.wtPath) || 0);
@@ -715,7 +794,8 @@ function buildComment(run, failure) {
     logPath: failure.logPath,
   });
   if (p.keepWorktree) {
-    const why = p.pushError ? `the push failed (${p.pushError})`
+    const why = p.noPush ? `${p.noPush}; nothing was pushed`
+      : p.pushError ? `the push failed (${p.pushError})`
       : p.salvage === 'kept' ? 'the partial work of the failed step is not committed'
         : 'the last changes are not committed';
     comment += `\n\nWorktree kept at \`${run.worktreePath}\`: ${why}.`;

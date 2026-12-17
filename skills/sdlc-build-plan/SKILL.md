@@ -18,3 +18,4 @@ You run the **Build-Plan stage** before any production code is written.
   - `## Escalations` listing any infrastructure, security, schema, personal-data, new dependency, or spec-gap items — or `None.` if nothing escalates.
 - In `tasks.md`, break the work into small, ordered TDD tasks (`- [ ] ...`).
 - Write the acceptance tests for each `AC-xx` in `spec.md` and verify they fail before implementation begins.
+- Do not commit; the runner commits. Do not run `git push`, `git config`, or `git remote`.

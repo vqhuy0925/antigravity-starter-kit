@@ -777,6 +777,105 @@ test('repair has a prompt and may write like build', () => {
   assert.strictEqual(isPathAllowedForStage('src/a.js', 'repair', {}), true);
 });
 
+// ---- an agent that commits its own change (final review F1) ------------------------------------
+
+/** An agent script entry that writes files, then commits them itself, as the runner never asked it to. */
+function commits(files, message = 'agent self-commit') {
+  return async (args) => {
+    await writes(files)(args);
+    git(['add', '-A', '--', ...Object.keys(files)], args.worktreePath);
+    git(['commit', '-m', message], args.worktreePath);
+    return { exitCode: 0, timedOut: false };
+  };
+}
+
+test('a repair agent that commits a protected-path change itself ends needs-human; its commit never reaches origin', async () => {
+  const t = makeDef({
+    files: { 'README.md': 'x\n', 'build.gradle': 'minimum = 0.80\n' },
+    repo: { protectedPaths: ['build.gradle'] },
+    agent: [writes({ 'src/a.js': 'a\n' }), commits({ 'build.gradle': 'minimum = 0.10\n', 'src/extra.js': 'e\n' })],
+  });
+  let gateRuns = 0;
+  t.def.steps = [agentStep(), gateStep(async () => (++gateRuns === 1 ? { ok: false, cause: 'coverage', output: 'low' } : { ok: true }))];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'needs-human', JSON.stringify(result));
+  assert.match(commentCalls(t.trello)[0], /build\.gradle \(protected path\)/);
+  const log = originLog(t.originPath);
+  assert.doesNotMatch(log, /agent self-commit/, 'the agent commit itself is never pushed');
+  // Spec 3.6: the protected change is kept for a person only as the runner's own checkpoint.
+  assert.match(log, /build repair 1 for #7/);
+});
+
+test('a writing agent that commits a secret itself: rails see it and nothing of it reaches origin', async () => {
+  const key = `AKIA${'ABCDEFGHIJKLMNOP'}`;
+  const t = makeDef({ agent: [commits({ 'src/cfg.js': `module.exports = '${key}';\n` })] });
+  t.def.steps = [agentStep()];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.failureClass, 'story-red', JSON.stringify(result));
+  assert.match(result.error, /Secret detected/);
+  assert.ok(!originBranchExists(t.originPath), 'nothing was pushed');
+  assert.match(commentCalls(t.trello)[0], /Worktree kept at/);
+});
+
+test('an agent that commits an allowed change ends as if it had left it uncommitted', async () => {
+  const outcome = async (script) => {
+    const t = makeDef({ agent: [script] });
+    t.def.steps = [agentStep(), gateStep(async () => ({ ok: true }))];
+    t.def.onSuccess = async (run) => ({ status: 'built', checkpoints: run.checkpoints.length });
+    const result = await runStage(t.def);
+    return { result, log: originLog(t.originPath), files: originFiles(t.originPath) };
+  };
+  const left = await outcome(writes({ 'src/a.js': 'a\n' }));
+  const committed = await outcome(commits({ 'src/a.js': 'a\n' }));
+  assert.deepStrictEqual(committed.result, left.result);
+  assert.deepStrictEqual(committed.result, { status: 'built', checkpoints: 1 });
+  assert.strictEqual(committed.log, left.log);
+  assert.strictEqual(committed.files, left.files);
+  assert.doesNotMatch(committed.log, /agent self-commit/);
+});
+
+test('a repair agent that commits the merge it resolves: the runner still makes the merge commit', async () => {
+  const t = makeDef({ files: { 'README.md': 'x' } });
+  git(['checkout', '-b', 'side'], t.repoPath);
+  write(t.repoPath, 'README.md', 'side');
+  git(['commit', '-am', 'side'], t.repoPath);
+  git(['checkout', 'main'], t.repoPath);
+  write(t.repoPath, 'README.md', 'main');
+  git(['commit', '-am', 'main'], t.repoPath);
+  const agent = fakeAgent([async (args) => {
+    write(args.worktreePath, 'README.md', 'resolved');
+    git(['add', '-A'], args.worktreePath);
+    git(['commit', '-m', 'agent self-commit', '--no-edit'], args.worktreePath);
+    return { exitCode: 0, timedOut: false };
+  }]);
+  t.def.ctx.gemini = agent;
+  let mergeInProgressAfterRound = null;
+  t.def.steps = [gateStep(async (run) => {
+    const wt = run.worktrees[0].wtPath;
+    try { git(['merge', 'side'], wt); } catch (_) { /* conflict expected */ }
+    return {
+      ok: false,
+      cause: 'conflict',
+      output: 'README.md',
+      afterRepair: async () => {
+        mergeInProgressAfterRound = fs.existsSync(path.join(t.repoPath, '.git', 'worktrees', '7-build', 'MERGE_HEAD'));
+        git(['add', '-A'], wt);
+        git(['commit', '-m', 'runner merge', '--no-edit'], wt);
+        return { ok: true };
+      },
+    };
+  }, { keepsTree: true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'built', JSON.stringify(result));
+  assert.strictEqual(mergeInProgressAfterRound, true, 'the merge is in progress again after the round');
+  const log = originLog(t.originPath);
+  assert.doesNotMatch(log, /agent self-commit/);
+  assert.match(log, /^runner merge/);
+  const parents = git(['rev-list', '--parents', '-n', '1', BRANCH], t.originPath).trim().split(' ').length - 1;
+  assert.strictEqual(parents, 2);
+  assert.strictEqual(git(['show', `${BRANCH}:README.md`], t.originPath), 'resolved');
+});
+
 test('reportFailure reports for a run that runStage did not create', async () => {
   const trello = fakeTrello();
   const state = new RunnerState({ logDir: makeTempDir() });
