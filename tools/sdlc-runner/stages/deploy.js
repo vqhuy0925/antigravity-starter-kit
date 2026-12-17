@@ -438,10 +438,12 @@ async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, d
  * - rolled back: while `ai-release-failed` was never on the card, set the failure labels and stop. Once the
  *   label was on the card (seen set, or seen now), only a person removing it releases the card again,
  *   which is how a release is approved again today (`claimCard` refuses a card with `ai-release-failed`);
- * - deployed with no recorded health result (the runner stopped mid-check): never again without a person.
+ * - deployed with no recorded health result (the runner stopped mid-check): reported once with
+ *   `ai-release-failed` (see `reportUnknownHealth`); as after a rollback, only a person removing that label
+ *   releases the card again.
  * Returns the result, or null when the release may run.
  */
-async function finishEarlierRelease({ card, labels, config, trello, state, proj, dryRun }) {
+async function finishEarlierRelease({ card, labels, config, trello, state, telegram, proj, dryRun }) {
   const record = readCardRelease(config, proj.name, card.id);
   const outcome = record ? record.outcome : null;
   const hasReleased = labels.includes('released');
@@ -491,12 +493,54 @@ async function finishEarlierRelease({ card, labels, config, trello, state, proj,
   }
 
   if (outcome === 'deployed') {
-    return {
-      status: 'skipped',
-      reason: 'deployed before with no recorded health result; check staging, then set released, or the failure labels and remove them to release again',
-    };
+    return reportUnknownHealth({ card, labels, config, trello, state, telegram, proj, dryRun, record });
   }
   return null;
+}
+
+/**
+ * A `deployed` record with no health result (the runner stopped mid-check) never deploys or rolls back
+ * by itself. On first sight: `ai-release-failed`, one comment and a Telegram notice (a Trello error goes
+ * to the pending report). Once the label was on the card, a person removing it releases again.
+ */
+async function reportUnknownHealth({ card, labels, config, trello, state, telegram, proj, dryRun, record }) {
+  const skipped = { status: 'skipped', reason: 'deployed before with no recorded health result; a person checks staging' };
+  if (labels.includes('ai-release-failed')) {
+    if (!record.failureLabelSeen && !dryRun) noteCardRelease(config, proj.name, card.id, { ...record, failureLabelSeen: true });
+    return skipped;
+  }
+  if (record.failureLabelSeen) return null;
+  if (dryRun) return skipped;
+
+  const comment = [
+    `**AI Agent — Staging Release Unknown (#${card.idShort})**`,
+    '',
+    `deployed, health result unknown: check staging. \`deployCommand\` ran (${record.at || 'time unknown'}), then the runner stopped before the health checks gave a result. Nothing was rolled back and nothing deploys again by itself.`,
+    `Next: check staging. Healthy: set \`released\` and move the card to \`${config.trello.lists.staging}\`. Not healthy: roll back by hand. To run the release again, remove \`ai-release-failed\`.`,
+  ].join('\n');
+  if (telegram && telegram.isConfigured()) {
+    await telegram.notifyHumanGate({
+      card,
+      stage: 'deploy',
+      project: proj.name,
+      title: `Staging release #${card.idShort}: health result unknown`,
+      body: 'deployCommand ran, then the runner stopped before the health checks gave a result. Check staging.',
+      hint: 'See the card for what to do next.',
+    }).catch(() => {});
+  }
+  try {
+    await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
+    noteCardRelease(config, proj.name, card.id, { ...record, failureLabelSeen: true });
+    await trello.addComment(card.id, comment);
+  } catch (err) {
+    try {
+      state.addPendingReport(card.id, { labels: ['ai-release-failed'], comment });
+    } catch (_) {
+      // The record still stops a second deploy.
+    }
+    return { ...skipped, cardUpdateFailed: errorText(err) };
+  }
+  return skipped;
 }
 
 /**
@@ -570,7 +614,7 @@ async function runDeployStage({
 
   let earlier;
   try {
-    earlier = await finishEarlierRelease({ card, labels, config, trello, state: runnerState, proj, dryRun });
+    earlier = await finishEarlierRelease({ card, labels, config, trello, state: runnerState, telegram, proj, dryRun });
   } catch (err) {
     // An unreadable record is never read as "not deployed yet".
     return { status: 'failed', failureClass: 'harness', error: `release record unreadable: ${errorText(err)}` };

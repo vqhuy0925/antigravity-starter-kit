@@ -1206,6 +1206,90 @@ test('release: after a rollback, removing the failure label releases again on pu
   assert.strictEqual(deploys(t).length, 2);
 });
 
+// ---- a release record left at `deployed` (final review F3) ---------------------------------------
+
+const releaseRecordPath = (t) => path.join(t.config.releaseRoot, 'acme-app', 'cards', `${t.card.id}.json`);
+const readReleaseRecord = (t) => JSON.parse(fs.readFileSync(releaseRecordPath(t), 'utf8'));
+
+/** The runner stopped after a green deployCommand, before the health result was written. */
+function leaveDeployedRecord(t) {
+  fs.mkdirSync(path.dirname(releaseRecordPath(t)), { recursive: true });
+  fs.writeFileSync(releaseRecordPath(t), JSON.stringify({ cardId: t.card.id, idShort: 7, outcome: 'deployed', at: '2026-12-16T10:00:00.000Z' }));
+}
+
+function fakeTelegram() {
+  const notices = [];
+  return {
+    notices,
+    isConfigured: () => true,
+    notifyHumanGate: async (n) => { notices.push(n); },
+    sendMessage: async (text) => { notices.push({ text }); },
+  };
+}
+
+test('release: a deployed record with no health result is reported once and deploys nothing', async () => {
+  const t = makeDeployStory();
+  leaveDeployedRecord(t);
+  t.args.telegram = fakeTelegram();
+  const first = await runDeployStage(t.args);
+  assert.strictEqual(first.status, 'skipped', JSON.stringify(first));
+  assert.deepStrictEqual(t.commands, [], 'no deploy, no rollback, no preflight');
+  assert.deepStrictEqual(labels(t), ['ai-release-failed']);
+  assert.strictEqual(comments(t).length, 1);
+  assert.match(comments(t)[0], /deployed, health result unknown: check staging/);
+  assert.strictEqual(t.args.telegram.notices.length, 1);
+  assert.match(t.args.telegram.notices[0].title, /health result unknown/i);
+  assert.strictEqual(readReleaseRecord(t).failureLabelSeen, true);
+  assert.strictEqual(readReleaseRecord(t).outcome, 'deployed');
+
+  // The label is on the card now: nothing more is said or done.
+  setCardLabels(t, [...APPROVED, 'ai-release-failed']);
+  const second = await runDeployStage(t.args);
+  assert.strictEqual(second.status, 'skipped');
+  assert.strictEqual(comments(t).length, 1);
+  assert.strictEqual(labels(t).length, 1);
+  assert.strictEqual(t.args.telegram.notices.length, 1);
+  assert.deepStrictEqual(t.commands, []);
+});
+
+test('release: a deployed record whose notice Trello refuses goes to the pending report', async () => {
+  const t = makeDeployStory();
+  leaveDeployedRecord(t);
+  t.args.telegram = fakeTelegram();
+  t.trello.failNext('addLabelToCard', new Error('Trello 500'));
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'skipped', JSON.stringify(result));
+  assert.match(result.cardUpdateFailed, /Trello 500/);
+  const pending = t.state.getPendingReports().find((r) => r.cardId === t.card.id);
+  assert.ok(pending, JSON.stringify(t.state.getPendingReports()));
+  assert.deepStrictEqual(pending.labels, ['ai-release-failed']);
+  assert.match(pending.comment, /deployed, health result unknown: check staging/);
+  assert.strictEqual(t.args.telegram.notices.length, 1, 'Telegram does not depend on Trello');
+  assert.notStrictEqual(readReleaseRecord(t).failureLabelSeen, true, 'the label has not reached the card yet');
+  assert.deepStrictEqual(t.commands, []);
+});
+
+test('release: after a deployed record was reported, removing ai-release-failed releases again', async () => {
+  const t = makeDeployStory();
+  leaveDeployedRecord(t);
+  await runDeployStage(t.args);
+  assert.deepStrictEqual(deploys(t), []);
+
+  setCardLabels(t, APPROVED);
+  const again = await runDeployStage(t.args);
+  assert.strictEqual(again.status, 'released', JSON.stringify(again));
+  assert.strictEqual(deploys(t).length, 1);
+});
+
+test('release: dryRun on a deployed record says nothing and writes nothing', async () => {
+  const t = makeDeployStory({ dryRun: true });
+  leaveDeployedRecord(t);
+  const result = await runDeployStage(t.args);
+  assert.strictEqual(result.status, 'skipped');
+  assert.deepStrictEqual(t.trello.calls, []);
+  assert.strictEqual(readReleaseRecord(t).failureLabelSeen, undefined);
+});
+
 test('release: dryRun writes no release record', async () => {
   const t = makeDeployStory({ dryRun: true });
   await runDeployStage(t.args);
