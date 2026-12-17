@@ -41,11 +41,13 @@ function tailOutput(text, maxLines = 40, maxChars = 3000) {
   return out;
 }
 
-function formatFailureComment({ stage, idShort, failureClass, cause, rounds, branchName, sha, next, output, logPath }) {
+/** `pushed`: the work reached the branch on origin in this run; only then does the comment say it is kept there. */
+function formatFailureComment({ stage, idShort, failureClass, cause, rounds, branchName, sha, next, output, logPath, pushed = true }) {
   const stageName = String(stage).charAt(0).toUpperCase() + String(stage).slice(1);
   const lines = [`**AI Agent — ${stageName} failed (#${idShort}): ${failureClass}**`, '', `Cause: ${cause}`];
   if (branchName) {
-    lines.push(`Tried: ${rounds || 0} repair round(s); work kept on \`${branchName}\`${sha ? ` (${sha})` : ''}`);
+    const kept = pushed ? `; work kept on \`${branchName}\`${sha ? ` (${sha})` : ''}` : '';
+    lines.push(`Tried: ${rounds || 0} repair round(s)${kept}`);
   }
   if (next) lines.push(`Next: ${next}`);
   const tail = tailOutput(output);

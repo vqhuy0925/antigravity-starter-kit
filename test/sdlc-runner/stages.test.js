@@ -262,6 +262,26 @@ test('build: red base after the plan step blocks before the build agent', async 
   assert.ok(git(['ls-tree', '-r', '--name-only', t.branchName], t.fixtures.default.originPath).includes(`${t.docs}/plan.md`), 'plan kept on origin');
 });
 
+test('build: a check command that times out is environment, with no base measurement and no repair', async () => {
+  const t = makeBuildStory();
+  const inner = t.args.runCmd;
+  t.args.runCmd = async (command, cwd, ...rest) => {
+    const res = await inner(command, cwd, ...rest);
+    const base = /^base-.+-[0-9a-f]{7}$/.test(path.basename(cwd));
+    if (command === 'chk' && !base) return { ...res, ok: false, timedOut: true, exitCode: null, stdout: 'still running' };
+    return res;
+  };
+  const agent = fakeAgent([planStep(t), writes({ 'src/x.js': 'x\n' })]);
+  t.args.gemini = agent;
+  const result = await runBuildStage(t.args);
+  assert.strictEqual(result.status, 'blocked', JSON.stringify(result));
+  assert.strictEqual(result.failureClass, 'environment');
+  assert.match(result.error, /timed out/);
+  assert.deepStrictEqual(stagesOf(agent), ['build-plan', 'build']);
+  assert.strictEqual(t.commands.filter((c) => c.command === 'chk' && c.base).length, 1, 'only the base result before the build agent');
+  assert.ok(labels(t).includes('ai-blocked:env'));
+});
+
 test('build: no second defect card while one is open', async () => {
   const t = makeBuildStory({ baseRed: ['default'] });
   t.args.gemini = fakeAgent([planStep(t)]);
@@ -865,6 +885,21 @@ test('probeHealthChecks counts a probe that throws as red and tries again', asyn
   assert.deepStrictEqual(slept, [10000]);
 });
 
+test('probeHealthChecks gives each request a time limit: a URL that never answers is red', async () => {
+  const seen = [];
+  const hanging = (url, opts) => {
+    seen.push(opts && opts.signal);
+    return new Promise(() => {});
+  };
+  const started = Date.now();
+  // The limit is 10 seconds, or the remaining healthTimeoutSeconds when that is smaller.
+  const failures = await probeHealthChecks(['http://x/health'], hanging, { timeoutSeconds: 1, intervalSeconds: 10, sleep: async () => {} });
+  assert.strictEqual(failures.length, 1);
+  assert.match(failures[0], /^http:\/\/x\/health error: no answer within 1s/);
+  assert.ok(Date.now() - started < 5000, 'the poll loop is not stalled');
+  assert.ok(seen[0] && typeof seen[0].aborted === 'boolean', 'the request gets an abort signal');
+});
+
 test('probeHealthChecks with timeoutSeconds 0 probes once', async () => {
   const slept = [];
   const failures = await probeHealthChecks(['http://x/health'], async () => {
@@ -1204,6 +1239,26 @@ test('release: after a rollback, removing the failure label releases again on pu
   const again = await runDeployStage(t.args);
   assert.strictEqual(again.status, 'released', JSON.stringify(again));
   assert.strictEqual(deploys(t).length, 2);
+});
+
+test('release: a rollback that fails is recorded and announced as a failed rollback, and runs no second time', async () => {
+  const t = makeDeployStory({ project: { healthTimeoutSeconds: 0 }, health: async () => ({ ok: false, status: 503 }), red: ['rollback.sh'] });
+  const telegram = { notices: [], isConfigured: () => true, notifyHumanGate: async (n) => { telegram.notices.push(n); } };
+  t.args.telegram = telegram;
+  const first = await runDeployStage(t.args);
+  assert.strictEqual(first.status, 'rollback-failed', JSON.stringify(first));
+  const record = JSON.parse(fs.readFileSync(path.join(t.config.releaseRoot, 'acme-app', 'cards', `${t.card.id}.json`), 'utf8'));
+  assert.strictEqual(record.outcome, 'rollback-failed');
+  assert.strictEqual(telegram.notices.length, 1);
+  assert.match(telegram.notices[0].title, /Rollback Failed/);
+  assert.doesNotMatch(telegram.notices[0].title, /Rolled Back/);
+  assert.match(comments(t)[0], /Auto-rollback failed/);
+
+  setCardLabels(t, [...APPROVED, 'release-failed', 'ai-release-failed']);
+  const second = await runDeployStage(t.args);
+  assert.strictEqual(second.status, 'skipped');
+  assert.strictEqual(deploys(t).length, 1);
+  assert.strictEqual(t.commands.filter((c) => c.command === 'rollback.sh').length, 1);
 });
 
 // ---- a release record left at `deployed` (final review F3) ---------------------------------------

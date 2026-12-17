@@ -174,6 +174,7 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
         return {
           ok: false,
           startFailed: Boolean(res.startFailed),
+          timedOut: Boolean(res.timedOut),
           repo: wt.key,
           command: wt.checkCommand,
           cause: `checkCommand ${why} in ${wt.key}: ${wt.checkCommand}`,

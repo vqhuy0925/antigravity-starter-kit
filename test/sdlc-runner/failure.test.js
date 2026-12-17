@@ -26,6 +26,12 @@ test('tailOutput keeps the last 40 lines and at most 3000 characters', () => {
   assert.ok(tailOutput('y'.repeat(10000)).length <= 3000);
 });
 
+test('formatFailureComment names the branch only when the work was pushed', () => {
+  const c = formatFailureComment({ stage: 'learn', idShort: 9, failureClass: 'agent', cause: 'x', rounds: 0, branchName: 'harness/9-x', sha: 'abc1234', pushed: false });
+  assert.ok(c.includes('Tried: 0 repair round(s)'), c);
+  assert.ok(!c.includes('work kept'), c);
+});
+
 test('formatFailureComment has heading, cause, tried, next, tail and log', () => {
   const c = formatFailureComment({ stage: 'build', idShort: 173, failureClass: 'story-red', cause: 'check in acme-backend, exit 1', rounds: 2, branchName: 'sdlc/173-x', sha: 'abc1234', next: 'Read the log, fix or remove the label to retry.', output: 'boom', logPath: '/l/x.log' });
   assert.ok(c.startsWith('**AI Agent — Build failed (#173): story-red**'));

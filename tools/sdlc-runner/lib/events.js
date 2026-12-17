@@ -16,7 +16,16 @@ function appendCardEvent(logDir, idShort, event) {
 function readCardEvents(logDir, idShort) {
   const file = cardLogPath(logDir, idShort);
   if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+  const events = [];
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    if (!line) continue;
+    try {
+      events.push(JSON.parse(line));
+    } catch (_) {
+      // A line cut short (the runner stopped mid-write) is skipped; the rest of the log still counts.
+    }
+  }
+  return events;
 }
 
 module.exports = { appendCardEvent, readCardEvents };

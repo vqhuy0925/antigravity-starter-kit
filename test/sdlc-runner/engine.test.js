@@ -812,6 +812,43 @@ test('repair has a prompt and may write like build', () => {
   assert.strictEqual(isPathAllowedForStage('src/a.js', 'repair', {}), true);
 });
 
+// ---- smaller items of the final review (S1, S2, S5) ---------------------------------------------
+
+test('readCardEvents skips a line that does not parse (a write cut short)', () => {
+  const logDir = makeTempDir();
+  write(logDir, 'cards/7.jsonl', '{"stage":"build","name":"check","result":"green"}\n{"stage":"build","na');
+  assert.deepStrictEqual(readCardEvents(logDir, 7), [{ stage: 'build', name: 'check', result: 'green' }]);
+});
+
+test('a gate command that timed out is environment: no base measurement, no repair round', async () => {
+  const commands = [];
+  const t = makeDef({ agent: [writes({ 'src/a.js': 'a\n' })], runCmd: async (command) => { commands.push(command); return { ok: true, exitCode: 0, stdout: '', stderr: '' }; } });
+  t.def.steps = [agentStep(), gateStep(async () => ({
+    ok: false, timedOut: true, repo: 'default', command: 'chk', cause: 'checkCommand timed out in default: chk', output: 'still running',
+  }), { blameBase: true })];
+  const result = await runStage(t.def);
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.failureClass, 'environment');
+  assert.match(result.error, /check: command timed out in default: chk/);
+  assert.deepStrictEqual(commands, [], 'the base branch is not measured');
+  assert.strictEqual(t.agent.calls.length, 1);
+});
+
+test('the failure comment says the work is kept on the branch only when it was pushed', async () => {
+  const kept = makeDef({ agent: [writes({ 'src/a.js': 'a\n' }, 1), writes({}, 1)] });
+  kept.def.steps = [agentStep()];
+  await runStage(kept.def);
+  assert.match(commentCalls(kept.trello)[0], /Tried: 0 repair round\(s\); work kept on `sdlc\/7-x`/);
+
+  const none = makeDef({ agent: [writes({ 'src/a.js': 'a\n' }, 1), writes({}, 1)] });
+  none.def.steps = [agentStep()];
+  none.def.pushOnFailure = false;
+  await runStage(none.def);
+  const comment = commentCalls(none.trello)[0];
+  assert.match(comment, /Tried: 0 repair round\(s\)/);
+  assert.doesNotMatch(comment, /work kept on/);
+});
+
 // ---- an agent that commits its own change (final review F1) ------------------------------------
 
 /** An agent script entry that writes files, then commits them itself, as the runner never asked it to. */

@@ -427,8 +427,8 @@ function findRepo(run, key) {
 /**
  * A gate step. Tracked files it dirtied are put back, unless the step `keepsTree` (a merge: what it
  * left is the state the repair round starts from, and its snapshot is taken after it).
- * Returns a red gate, or null when green or skipped. A command that cannot start is class
- * environment; `needsHuman` is class needs-human at once; a red the base branch shares is base-red.
+ * Returns a red gate, or null when green or skipped. A command that cannot start or timed out is
+ * class environment; `needsHuman` is class needs-human at once; a red the base branch shares is base-red.
  */
 async function runGate(run, step) {
   const { def } = run;
@@ -454,11 +454,13 @@ async function runGate(run, step) {
     logEvent(run, step.name, 'needs-human', startedAt, logPath);
     throw new StageFailure({ failureClass: 'needs-human', cause: `${step.name}: ${res.cause || 'red'}`, output: res.output || '', logPath });
   }
-  if (res.startFailed) {
-    logEvent(run, step.name, 'start-failed', startedAt, logPath);
+  // A command that could not start or timed out measured nothing: no base lookup, no repair round.
+  if (res.startFailed || res.timedOut) {
+    const why = res.startFailed ? 'could not start' : 'timed out';
+    logEvent(run, step.name, res.startFailed ? 'start-failed' : 'timed-out', startedAt, logPath);
     throw new StageFailure({
       failureClass: 'environment',
-      cause: `${step.name}: command could not start${res.repo ? ` in ${res.repo}` : ''}${res.command ? `: ${res.command}` : ''}`,
+      cause: `${step.name}: command ${why}${res.repo ? ` in ${res.repo}` : ''}${res.command ? `: ${res.command}` : ''}`,
       output: res.output || '',
       logPath,
     });
@@ -701,7 +703,10 @@ function pushWork(run) {
   for (const wt of run.worktrees) {
     try {
       const ahead = Number(gh.git(['rev-list', '--count', 'HEAD', '--not', '--remotes=origin'], wt.wtPath) || 0);
-      if (ahead > 0) gh.pushBranch(wt.wtPath, run.def.branchName);
+      if (ahead > 0) {
+        gh.pushBranch(wt.wtPath, run.def.branchName);
+        priv(run).pushed = true;
+      }
     } catch (err) {
       priv(run).pushError = `${wt.key}: ${err.message || err}`;
       priv(run).keepWorktree = true;
@@ -788,6 +793,7 @@ function buildComment(run, failure) {
     cause: failure.cause,
     rounds: run.roundsUsed,
     branchName: run.worktrees.length > 0 ? def.branchName : null,
+    pushed: Boolean(p.pushed),
     sha: headSha(run),
     next: failure.next || defaultNext,
     output: failure.output,

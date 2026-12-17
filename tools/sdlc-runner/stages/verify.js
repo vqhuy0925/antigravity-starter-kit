@@ -288,6 +288,7 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
         return {
           ok: false,
           startFailed: Boolean(res.startFailed),
+          timedOut: Boolean(res.timedOut),
           repo: wt.key,
           command: wt.checkCommand,
           cause: `checkCommand ${why} in ${wt.key}: ${wt.checkCommand}`,
@@ -314,6 +315,7 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
         return {
           ok: false,
           startFailed: Boolean(res.startFailed),
+          timedOut: Boolean(res.timedOut),
           repo: wt.key,
           command: wt.e2eCommand,
           cause: `e2eCommand ${why} in ${wt.key}: ${wt.e2eCommand}`,

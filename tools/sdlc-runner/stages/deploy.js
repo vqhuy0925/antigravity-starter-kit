@@ -33,7 +33,7 @@ function saveReleaseState(config, projectName, state) {
 
 /**
  * What the runner did for one card, kept on disk so that no Trello error can make it deploy twice:
- * { outcome: 'deployed' | 'released' | 'rolled-back', at, bookkept?, failureLabelSeen? }.
+ * { outcome: 'deployed' | 'released' | 'rolled-back' | 'rollback-failed', at, bookkept?, failureLabelSeen? }.
  * 'deployed': `deployCommand` was green, the health result is not recorded yet.
  */
 function getCardReleasePath(config, projectName, cardId) {
@@ -76,13 +76,33 @@ function getDeployCwd(proj) {
     : proj.repoPath;
 }
 
-/** One round over every health check: the failures, a probe that throws included. */
-async function probeOnce(healthChecks, fetchImpl) {
+const PROBE_LIMIT_MS = 10 * 1000;
+
+/** One request with a time limit: a URL that never answers is red, it never stalls the poll loop. */
+function fetchWithLimit(fetchImpl, url, limitMs) {
+  const controller = new AbortController();
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`no answer within ${Math.round(limitMs / 1000)}s`));
+    }, limitMs);
+  });
+  return Promise.race([Promise.resolve().then(() => fetchImpl(url, { signal: controller.signal })), expired])
+    .finally(() => clearTimeout(timer));
+}
+
+/**
+ * One round over every health check: the failures, a probe that throws or does not answer in time
+ * included. Each request waits 10 seconds at most, or what is left of the deadline when that is less.
+ */
+async function probeOnce(healthChecks, fetchImpl, deadline = null) {
   const failures = [];
   for (const hc of healthChecks) {
     const url = typeof hc === 'string' ? hc : hc.url;
+    const left = deadline === null ? PROBE_LIMIT_MS : Math.max(deadline - Date.now(), 1000);
     try {
-      const res = await fetchImpl(url);
+      const res = await fetchWithLimit(fetchImpl, url, Math.min(PROBE_LIMIT_MS, left));
       if (!res.ok) failures.push(`${url} returned ${res.status}`);
     } catch (err) {
       failures.push(`${url} error: ${err.message}`);
@@ -97,10 +117,11 @@ async function probeOnce(healthChecks, fetchImpl) {
  */
 async function probeHealthChecks(healthChecks = [], fetchImpl = fetch, { timeoutSeconds = 0, intervalSeconds = 10, sleep = realSleep } = {}) {
   const rounds = timeoutSeconds > 0 && intervalSeconds > 0 ? Math.floor(timeoutSeconds / intervalSeconds) + 1 : 1;
+  const deadline = timeoutSeconds > 0 ? Date.now() + timeoutSeconds * 1000 : null;
   let failures = [];
   for (let round = 1; round <= rounds; round++) {
     if (round > 1) await sleep(intervalSeconds * 1000);
-    failures = await probeOnce(healthChecks, fetchImpl);
+    failures = await probeOnce(healthChecks, fetchImpl, deadline);
     if (failures.length === 0) break;
   }
   return failures;
@@ -273,14 +294,18 @@ function commandWhy(res) {
 /** Step 6: today's rollback, incident card, labels and Telegram, after a failed deploy or health check. */
 async function rollBack({ card, config, trello, state, telegram, proj, exec, deployEnv, changedList, kind, failures }) {
   let rollbackNote = 'No rollbackCommand configured.';
+  let rollbackFailed = false;
   if (proj.rollbackCommand) {
     const command = proj.rollbackCommand.replace(/\{changedRepos\}/g, changedList);
     const timeoutMs = (config.deployTimeoutMinutes || 30) * 60 * 1000;
     const rbRes = await exec(command, getDeployCwd(proj), timeoutMs, deployEnv, logPathFor(config, card, 'rollback'));
+    rollbackFailed = !rbRes.ok;
     rollbackNote = rbRes.ok ? 'Auto-rollback succeeded.' : `Auto-rollback failed (exit ${rbRes.exitCode}).`;
   }
+  // A failed rollback is named as what it is; its record stops a second deploy or rollback the same way.
+  const outcome = rollbackFailed ? 'rollback-failed' : 'rolled-back';
   const rolledBackAt = new Date().toISOString();
-  noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome: 'rolled-back', at: rolledBackAt, failureLabelSeen: false });
+  noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome, at: rolledBackAt, failureLabelSeen: false });
   const what = kind === 'health' ? 'Health check failures' : 'Deploy failure';
   const incidentList = config.trello.lists.backlog || config.trello.lists.operate;
   const incidentName = `Incident: Staging release #${card.idShort} ${kind === 'health' ? 'failed health checks' : 'failed to deploy'}`;
@@ -288,7 +313,7 @@ async function rollBack({ card, config, trello, state, telegram, proj, exec, dep
   try {
     await trello.addLabelToCard(card.id, 'release-failed', 'red');
     await trello.addLabelToCard(card.id, 'ai-release-failed', 'red');
-    noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome: 'rolled-back', at: rolledBackAt, failureLabelSeen: true });
+    noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome, at: rolledBackAt, failureLabelSeen: true });
     incidentCard = await trello.createCard({
       listName: incidentList,
       name: incidentName,
@@ -316,19 +341,19 @@ async function rollBack({ card, config, trello, state, telegram, proj, exec, dep
         `Set by hand: labels \`release-failed\` and \`ai-release-failed\`, and an incident card "${incidentName}" in \`${incidentList}\`.`,
       ].join('\n'),
     });
-    return { status: 'rolled-back', failures, cardUpdateFailed };
+    return { status: outcome, failures, cardUpdateFailed };
   }
   if (telegram && telegram.isConfigured()) {
     await telegram.notifyHumanGate({
       card: incidentCard || card,
       stage: 'operate',
       project: proj.name,
-      title: `Staging Release Rolled Back (#${card.idShort})`,
+      title: rollbackFailed ? `Staging Rollback Failed (#${card.idShort})` : `Staging Release Rolled Back (#${card.idShort})`,
       body: `${what}:\n- ${failures.join('\n- ')}\n${rollbackNote}`,
       hint: 'Reply "fix", "schedule", or "dismiss" to triage this incident.',
     }).catch(() => {});
   }
-  return { status: 'rolled-back', failures };
+  return { status: outcome, failures };
 }
 
 function logPathFor(config, card, name) {
@@ -435,7 +460,7 @@ async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, d
 /**
  * A card this runner deployed before is never deployed again by accident (fix round 2):
  * - released (record or label): finish the label and the move that are missing, nothing else;
- * - rolled back: while `ai-release-failed` was never on the card, set the failure labels and stop. Once the
+ * - rolled back, or the rollback failed: while `ai-release-failed` was never on the card, set the failure labels and stop. Once the
  *   label was on the card (seen set, or seen now), only a person removing it releases the card again,
  *   which is how a release is approved again today (`claimCard` refuses a card with `ai-release-failed`);
  * - deployed with no recorded health result (the runner stopped mid-check): reported once with
@@ -467,7 +492,8 @@ async function finishEarlierRelease({ card, labels, config, trello, state, teleg
     return { status: 'released', alreadyReleased: true };
   }
 
-  if (outcome === 'rolled-back') {
+  // A failed rollback stops a second deploy or rollback exactly as a rollback does.
+  if (outcome === 'rolled-back' || outcome === 'rollback-failed') {
     if (labels.includes('ai-release-failed')) {
       if (!record.failureLabelSeen && !dryRun) noteCardRelease(config, proj.name, card.id, { ...record, failureLabelSeen: true });
       return { status: 'skipped', reason: 'rolled back; a person removes ai-release-failed to release again' };
@@ -485,9 +511,9 @@ async function finishEarlierRelease({ card, labels, config, trello, state, teleg
         } catch (_) {
           // The record still stops a second deploy.
         }
-        return { status: 'rolled-back', alreadyRolledBack: true, cardUpdateFailed: errorText(err) };
+        return { status: outcome, alreadyRolledBack: true, cardUpdateFailed: errorText(err) };
       }
-      return { status: 'rolled-back', alreadyRolledBack: true };
+      return { status: outcome, alreadyRolledBack: true };
     }
     return null;
   }
