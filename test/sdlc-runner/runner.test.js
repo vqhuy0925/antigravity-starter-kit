@@ -11,17 +11,16 @@ const { TrelloClient, getCardProject, hasCardProjectLabel, isDesignReady, AI_COM
 const { GitHubClient } = require('../../tools/sdlc-runner/lib/github');
 const { GeminiRunner, buildCliArgs, quoteCmdArg, parseGeminiStreamOutput, prepareStageWorkspace } = require('../../tools/sdlc-runner/lib/gemini');
 const { TelegramClient, parseTelegramReplyText } = require('../../tools/sdlc-runner/lib/telegram');
-const { isPathAllowedForStage, verifyWorktreeRails, commitAsAiAgent } = require('../../tools/sdlc-runner/lib/rails');
+const { isPathAllowedForStage, verifyWorktreeRails } = require('../../tools/sdlc-runner/lib/rails');
 const { evaluatePlanEscalation } = require('../../tools/sdlc-runner/lib/policy');
 const { evaluateRouteDecision } = require('../../tools/sdlc-runner/lib/route');
 const { runDeployStage } = require('../../tools/sdlc-runner/stages/deploy');
+const { RunnerState } = require('../../tools/sdlc-runner/lib/claims');
 const { runOperateProbes, probeLogChecks } = require('../../tools/sdlc-runner/stages/operate');
 const { slugifyTitle, getWorkspaceDocsDir, verifyProjectRails, bridgeWorkspaceContext, isUiFile, collectEvidenceScreenshots } = require('../../tools/sdlc-runner/stages/common');
 const { pollOnce } = require('../../tools/sdlc-runner/cli');
 
-function makeTempDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-runner-test-'));
-}
+const { makeTempDir } = require('./fakes');
 
 test('loadConfig defaults to agy CLI and resolves project paths, backlog list, and telegram settings', () => {
   const dir = makeTempDir();
@@ -124,13 +123,47 @@ test('TrelloClient claims cards, uploads attachments, extracts project, and dete
   assert.strictEqual(att.id, 'att1');
   assert.ok(calls.some((c) => c.url.includes('/cards/c1/attachments') && c.body instanceof FormData));
 
-  assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\nQuestions...` }]), false);
-  assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\n${NO_OPEN_QUESTIONS_MARKER}` }]), true);
-  assert.strictEqual(isDesignReady([{ text: 'PO answer: option a' }]), true);
+  const team = ['devuser'];
+  assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\nQuestions...` }], team), false);
+  assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\n${NO_OPEN_QUESTIONS_MARKER}` }], team), true);
+  assert.strictEqual(isDesignReady([{ author: 'devuser', text: 'Answer: option a' }], team), true);
+  assert.strictEqual(isDesignReady([{ author: 'stranger', text: 'Answer: option a' }], team), false);
   assert.strictEqual(isDesignReady([
     { text: `${AI_COMMENT_PREFIX} Design failed**\nRails rejected...` },
-    { text: '**Human Reply (Telegram @devuser)**\n\nĐồng ý đề xuất AI' },
-  ]), true);
+    { author: 'devuser', text: '**Human Reply (Telegram @devuser)**\n\nĐồng ý đề xuất AI' },
+  ], team), true);
+});
+
+test('TrelloClient.addLabelToCard: a refused add of a label the card already has counts as done', async () => {
+  /** A board with one label; `onCard` says whether the card carries it; the add is always refused. */
+  const board = (onCard, readFails = false) => {
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+      const u = new URL(url);
+      calls.push(`${opts.method} ${u.pathname}`);
+      if (u.pathname.endsWith('/boards/b1/labels')) return { ok: true, json: async () => [{ id: 'lbl9', name: 'ai-build-failed' }] };
+      if (opts.method === 'POST' && u.pathname.endsWith('/cards/c1/idLabels')) {
+        return { ok: false, status: 400, text: async () => 'that label is already on the card' };
+      }
+      if (opts.method === 'GET' && u.pathname.endsWith('/cards/c1')) {
+        if (readFails) return { ok: false, status: 500, text: async () => 'down' };
+        return { ok: true, json: async () => ({ id: 'c1', idLabels: onCard ? ['lbl1', 'lbl9'] : ['lbl1'] }) };
+      }
+      return { ok: false, status: 404, text: async () => 'unexpected' };
+    };
+    return { calls, client: new TrelloClient({ apiKey: 'k', token: 't', boardId: 'b1', fetchImpl }) };
+  };
+
+  const already = board(true);
+  const label = await already.client.addLabelToCard('c1', 'ai-build-failed', 'red');
+  assert.strictEqual(label.id, 'lbl9');
+  assert.ok(already.calls.includes('GET /1/cards/c1'), already.calls.join('\n'));
+
+  const missing = board(false);
+  await assert.rejects(missing.client.addLabelToCard('c1', 'ai-build-failed', 'red'), /idLabels failed \(400\): that label is already on the card/);
+
+  const unreadable = board(true, true);
+  await assert.rejects(unreadable.client.addLabelToCard('c1', 'ai-build-failed', 'red'), /idLabels failed \(400\)/);
 });
 
 test('verifyWorktreeRails enforces stage boundaries (including Java tests) and blocks secrets', () => {
@@ -166,32 +199,6 @@ test('verifyWorktreeRails enforces stage boundaries (including Java tests) and b
   assert.match(badRes.violations[0], /Secret detected/);
 });
 
-test('commitAsAiAgent excludes .define/ and stamps Antigravity CLI trailer', () => {
-  const gitCalls = [];
-  const mockGh = {
-    git: (args) => {
-      gitCalls.push(args);
-      if (args[0] === 'diff') return 'docs/stories/1-login/intent.md';
-      return '';
-    },
-  };
-
-  const committed = commitAsAiAgent({
-    ghClient: mockGh,
-    worktreePath: '/tmp/wt',
-    message: 'docs: define #1',
-    model: null,
-    harnessVersion: '1.0.0',
-    runBy: 'dev',
-    cli: 'agy',
-  });
-  assert.strictEqual(committed, true);
-  assert.deepStrictEqual(gitCalls[0], ['add', '-A', '--', '.', ':!.define']);
-  const commitMsg = gitCalls[2][gitCalls[2].length - 1];
-  assert.match(commitMsg, /AI-Tool: Antigravity CLI \(agy\)/);
-  assert.match(commitMsg, /AI-Model: default/);
-});
-
 test('evaluatePlanEscalation triggers on policy globs and plan.md Escalations', () => {
   const policy = {
     default: { security: ['*auth*'] },
@@ -222,9 +229,10 @@ test('evaluateRouteDecision enforces specialist votes and hard rails', () => {
     { aspect: 'scope', verdict: 'merge', humanChecks: [] },
     { aspect: 'ux', verdict: 'merge', humanChecks: [] },
   ];
-  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120, isDefectFix: true }).route, 'route:agent');
-  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 450, maxLines: 300, isDefectFix: true }).route, 'route:human');
-  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120, isDefectFix: false }).route, 'route:human');
+  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120 }).route, 'route:agent');
+  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 450, maxLines: 300 }).route, 'route:human');
+  // Any kind of work, and a plan that escalated and was answered, merge on the votes and the rails alone.
+  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120, isDefectFix: false, escalatedPlan: true }).route, 'route:agent');
 });
 
 test('parseGeminiStreamOutput and prepareStageWorkspace handle agy/gemini stream-json and .define files', () => {
@@ -263,7 +271,7 @@ test('TelegramClient sends HITL prompts and routes group replies back to Trello 
             { update_id: 10, message: { message_id: 600, chat: { id: -1001 }, from: { id: 9999, username: 'stranger' }, text: 'approve', reply_to_message: { message_id: 501 } } },
             // Authorized reply to Define question -> Trello comment
             { update_id: 11, message: { message_id: 601, chat: { id: -1001 }, from: { id: 42, username: 'devuser' }, text: 'Use option A for CSV export', reply_to_message: { message_id: 501 } } },
-            // Authorized reply to Plan escalation -> adds plan:approved
+            // Authorized reply to the plan's questions -> a comment, no approval label
             { update_id: 12, message: { message_id: 602, chat: { id: -1001 }, from: { id: 42, username: 'devuser' }, text: 'approve', reply_to_message: { message_id: 502 } } },
           ],
         }),
@@ -305,7 +313,9 @@ test('TelegramClient sends HITL prompts and routes group replies back to Trello 
   assert.strictEqual(actions.length, 2);
   assert.strictEqual(comments.length, 2);
   assert.match(comments[0].text, /Use option A for CSV export/);
-  assert.deepStrictEqual(labels, [{ id: 'card2', label: 'plan:approved' }]);
+  assert.strictEqual(comments[1].id, 'card2');
+  assert.match(comments[1].text, /approve/);
+  assert.deepStrictEqual(labels, [], 'no reply approves a plan');
   assert.strictEqual(tg.loadState().lastUpdateId, 12);
 
   assert.deepStrictEqual(parseTelegramReplyText('/fix #99'), { cardShort: 99, action: 'fix', text: 'fix' });
@@ -326,7 +336,7 @@ test('probeLogChecks and runOperateProbes detect staging log errors, create inci
     notifyHumanGate: async (payload) => tgAlerts.push(payload),
   };
 
-  const logFails = probeLogChecks(
+  const logFails = await probeLogChecks(
     [{ name: 'backend-docker', command: 'ssh vps docker logs', errorPattern: 'ERROR|Exception' }],
     { runCmdFn: () => ({ ok: true, exitCode: 0, stdout: 'INFO started\nERROR NullPointerException in PatientService', stderr: '' }) }
   );
@@ -373,6 +383,11 @@ test('runDeployStage auto-rolls back and creates Incident card when staging heal
     moveCardToList: async () => {},
   };
 
+  // A release the runner can take back by itself: a safe way back, and an earlier release to go back to.
+  fs.mkdirSync(path.join(dir, 'releases', 'acme-app', 'cards'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'releases', 'acme-app', 'cards', 'c1-judgement.json'), JSON.stringify({ risk: 'low', rollbackSafe: true, reasons: [] }));
+  fs.writeFileSync(path.join(dir, 'releases', 'acme-app', 'current.json'), '{}');
+
   const config = {
     defaultProject: 'acme-app',
     releaseRoot: path.join(dir, 'releases'),
@@ -384,23 +399,36 @@ test('runDeployStage auto-rolls back and creates Incident card when staging heal
         baseBranch: 'main',
         deployCommand: 'node -e "process.exit(0)"',
         rollbackCommand: 'node -e "process.exit(0)"',
+        deployAutoRollback: true,
         healthChecks: [{ url: 'http://localhost:9999/health' }],
         logChecks: [],
       },
     },
   };
 
+  // No real deploy command, git or network: the clone sync, the commands and the wait are faked.
+  const commands = [];
   const res = await runDeployStage({
-    card: { id: 'c1', idShort: 42, name: 'Add appointment reminder', labels: [{ name: 'release-ready' }, { name: 'release:approved' }] },
+    card: { id: 'c1', idShort: 42, name: 'Add appointment reminder', labels: [{ name: 'release-ready' }] },
     config,
     trello: mockTrello,
-    gh: {},
+    gh: { getPullRequestState: () => null, git: () => '' },
     gemini: {},
     fetchImpl: async () => ({ ok: false, status: 503 }),
     dryRun: false,
+    state: new RunnerState({ logDir: path.join(dir, 'logs') }),
+    runCmd: async (command, cwd) => {
+      commands.push({ command, cwd });
+      return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+    },
+    sleep: async () => {},
   });
 
   assert.strictEqual(res.status, 'rolled-back');
+  assert.deepStrictEqual(commands, [
+    { command: 'node -e "process.exit(0)"', cwd: dir },
+    { command: 'node -e "process.exit(0)"', cwd: dir },
+  ]);
   assert.ok(addedLabels.includes('release-failed'));
   assert.ok(addedLabels.includes('ai-release-failed'));
   assert.strictEqual(createdCards.length, 1);
@@ -560,7 +588,7 @@ test('GitHubClient.getChangedFiles preserves leading status space on modified fi
   const gh = new GitHubClient({
     execFn: () => ({
       status: 0,
-      stdout: ' M docs/stories/42-export-report/intent.md\n?? docs/stories/42-export-report/spec.md\nR  old.md -> docs/stories/42-export-report/new.md\n',
+      stdout: [' M docs/stories/42-export-report/intent.md', '?? docs/stories/42-export-report/spec.md', 'R  docs/stories/42-export-report/new.md', 'old.md', ''].join('\0'),
       stderr: '',
     }),
   });

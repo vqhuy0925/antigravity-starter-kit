@@ -13,12 +13,15 @@
   "maxIssuesPerRun": 2,
   "stageTimeoutMinutes": 20,
   "buildTimeoutMinutes": 90,
+  "maxRepairRounds": 2,
+  "requires": { "node": ">=22.22.0" },
   "autoMergeMaxLines": 300,
   "learnEnabled": false,
   "requireProjectLabel": true,
   "buildAuthors": ["your-trello-username"],
   "releaseAuthorizers": ["your-trello-username"],
-  "rolesPath": "./roles.json",
+  "teamPath": "./team.json",
+  "designCheck": true,
   "planPolicyPath": "./plan-policy.json",
   "trello": {
     "boardId": "YOUR_TRELLO_BOARD_ID",
@@ -52,13 +55,21 @@
         "acme-backend": {
           "repoPath": "./repos/acme-backend",
           "baseBranch": "main",
-          "checkCommand": ".\\gradlew.bat test"
+          "checkCommand": ".\\gradlew.bat test",
+          "setupCommand": null,
+          "preflight": [{ "name": "java", "command": "java -version" }],
+          "generatedPaths": ["*openapi.json"],
+          "protectedPaths": ["build.gradle", "*/build.gradle"]
         },
         "acme-ui": {
           "repoPath": "./repos/acme-ui",
           "baseBranch": "main",
-          "checkCommand": "(if not exist node_modules npm ci --prefer-offline --no-audit) && npm run lint && npm run test:unit",
-          "e2eCommand": "(if not exist node_modules npm ci --prefer-offline --no-audit) && npm run test:e2e"
+          "setupCommand": "(if not exist node_modules npm ci --prefer-offline --no-audit)",
+          "preflight": [{ "name": "node", "command": "node -v" }],
+          "generatedPaths": ["yarn.lock"],
+          "protectedPaths": ["playwright.config.*", "vitest.config.*", "eslint.config.*"],
+          "checkCommand": "npm run lint && npm run test:unit",
+          "e2eCommand": "npm run test:e2e"
         },
         "acme-knowledge": {
           "repoPath": "./repos/acme-knowledge",
@@ -67,10 +78,14 @@
         }
       },
       "deployCommand": null,
+      "deployRepo": null,
+      "deployPreflight": [],
+      "healthTimeoutSeconds": 180,
       "rollbackCommand": null,
       "healthChecks": [],
       "logChecks": [],
-      "autoMerge": false
+      "autoMerge": false,
+      "deployAutoRollback": false
     }
   }
 }

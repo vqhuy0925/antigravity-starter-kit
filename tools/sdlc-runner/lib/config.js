@@ -71,8 +71,16 @@ function loadConfig(configPath) {
     models.default = raw.model;
   }
 
+  const checkTimeoutMinutes = Number(raw.checkTimeoutMinutes || 20);
+  const e2eTimeoutMinutes = Number(raw.e2eTimeoutMinutes || 15);
+  const maxRepairRounds = typeof raw.maxRepairRounds === 'number'
+    ? { default: raw.maxRepairRounds }
+    : { default: 2, ...(raw.maxRepairRounds && typeof raw.maxRepairRounds === 'object' ? raw.maxRepairRounds : {}) };
+
   const projects = {};
   for (const [name, proj] of Object.entries(raw.projects || {})) {
+    const projCheckTimeout = Number(proj.checkTimeoutMinutes || checkTimeoutMinutes);
+    const projE2eTimeout = Number(proj.e2eTimeoutMinutes || e2eTimeoutMinutes);
     let repos = null;
     if (proj.repos && typeof proj.repos === 'object' && Object.keys(proj.repos).length > 0) {
       repos = {};
@@ -83,6 +91,12 @@ function loadConfig(configPath) {
           baseBranch: rCfg.baseBranch || proj.baseBranch || raw.baseBranch || 'main',
           checkCommand: rCfg.checkCommand || proj.checkCommand || 'npm test',
           e2eCommand: rCfg.e2eCommand || null,
+          setupCommand: rCfg.setupCommand || null,
+          preflight: Array.isArray(rCfg.preflight) ? rCfg.preflight : [],
+          generatedPaths: Array.isArray(rCfg.generatedPaths) ? rCfg.generatedPaths : [],
+          protectedPaths: Array.isArray(rCfg.protectedPaths) ? rCfg.protectedPaths : [],
+          checkTimeoutMinutes: Number(rCfg.checkTimeoutMinutes || projCheckTimeout),
+          e2eTimeoutMinutes: Number(rCfg.e2eTimeoutMinutes || projE2eTimeout),
         };
       }
     }
@@ -92,6 +106,12 @@ function loadConfig(configPath) {
       ? path.resolve(baseDir, proj.repoPath)
       : (docsRepo && repos[docsRepo] ? repos[docsRepo].repoPath : null);
 
+    const deployCommand = proj.deployCommand || null;
+    const deployRepo = proj.deployRepo || null;
+    if (repoKeys.length > 1 && deployCommand && !(deployRepo && repos[deployRepo])) {
+      throw new Error(`Project '${name}' has several repositories and a deployCommand: set deployRepo to one of ${repoKeys.join(', ')}`);
+    }
+
     projects[name] = {
       name,
       repoPath: primaryRepoPath,
@@ -99,13 +119,27 @@ function loadConfig(configPath) {
       docsRepo,
       baseBranch: proj.baseBranch || raw.baseBranch || 'main',
       docsDir: proj.docsDir || 'docs/stories',
+      // Decision records that bind every story, in the documents repository.
+      adrDir: proj.adrDir || 'docs/adr',
       checkCommand: proj.checkCommand || 'npm test',
       e2eCommand: proj.e2eCommand || null,
-      deployCommand: proj.deployCommand || null,
+      deployCommand,
+      deployRepo,
+      // 0 means one probe, no wait; only a missing value gets the default.
+      healthTimeoutSeconds: proj.healthTimeoutSeconds === undefined || proj.healthTimeoutSeconds === null ? 180 : Number(proj.healthTimeoutSeconds),
+      deployPreflight: Array.isArray(proj.deployPreflight) ? proj.deployPreflight : [],
+      setupCommand: proj.setupCommand || null,
+      preflight: Array.isArray(proj.preflight) ? proj.preflight : [],
+      generatedPaths: Array.isArray(proj.generatedPaths) ? proj.generatedPaths : [],
+      protectedPaths: Array.isArray(proj.protectedPaths) ? proj.protectedPaths : [],
+      checkTimeoutMinutes: projCheckTimeout,
+      e2eTimeoutMinutes: projE2eTimeout,
       rollbackCommand: proj.rollbackCommand || null,
       healthChecks: Array.isArray(proj.healthChecks) ? proj.healthChecks : [],
       logChecks: Array.isArray(proj.logChecks) ? proj.logChecks : [],
       autoMerge: Boolean(proj.autoMerge ?? raw.autoMerge ?? false),
+      // On: a release whose way back the deploy agent judged safe goes out without asking anyone.
+      deployAutoRollback: Boolean(proj.deployAutoRollback ?? raw.deployAutoRollback ?? false),
     };
   }
 
@@ -133,6 +167,11 @@ function loadConfig(configPath) {
     lockMinutes: Number(raw.lockMinutes || 60),
     stageTimeoutMinutes: Number(raw.stageTimeoutMinutes || 20),
     buildTimeoutMinutes: Number(raw.buildTimeoutMinutes || 90),
+    checkTimeoutMinutes,
+    e2eTimeoutMinutes,
+    deployTimeoutMinutes: Number(raw.deployTimeoutMinutes || 30),
+    maxRepairRounds,
+    requires: raw.requires && typeof raw.requires === 'object' ? raw.requires : {},
     autoMergeMaxLines: Number(raw.autoMergeMaxLines || 300),
     operateFailThreshold: Number(raw.operateFailThreshold || 2),
     learnEnabled: Boolean(raw.learnEnabled ?? true),
@@ -153,7 +192,11 @@ function loadConfig(configPath) {
       lists,
     },
     telegram,
+    // The team: whose comment answers an open question. `rolesPath` is read only while there is no team file.
+    teamPath: path.resolve(baseDir, raw.teamPath || './team.json'),
     rolesPath: raw.rolesPath ? path.resolve(baseDir, raw.rolesPath) : null,
+    // A separate read-only session checks a specification before it is published.
+    designCheck: raw.designCheck !== false,
     planPolicyPath: raw.planPolicyPath ? path.resolve(baseDir, raw.planPolicyPath) : null,
     defaultProject: raw.defaultProject || Object.keys(projects)[0] || null,
     projects,
@@ -165,6 +208,13 @@ function getStageModel(config, stage) {
   const configured = config.models && (config.models[stage] || config.models.default);
   if (configured) return configured;
   return config.cli === 'gemini' ? 'gemini-2.5-pro' : null;
+}
+
+/** Repair rounds allowed for a stage: its own value, else the default. */
+function getRepairRounds(config, stage) {
+  const rounds = config.maxRepairRounds || {};
+  const n = rounds[stage] !== undefined ? rounds[stage] : rounds.default;
+  return Number.isFinite(Number(n)) ? Number(n) : 2;
 }
 
 /** Resolve project configuration by project name or fallback defaultProject. */
@@ -183,4 +233,5 @@ module.exports = {
   loadConfig,
   getStageModel,
   getProjectConfig,
+  getRepairRounds,
 };

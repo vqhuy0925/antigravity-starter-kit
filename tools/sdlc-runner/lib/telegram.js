@@ -7,7 +7,9 @@ const MAX_TELEGRAM_LEN = 3900;
 const MAX_TRACKED_MESSAGES = 200;
 
 /**
- * Parse a Telegram reply into a structured intent (approve/fix/schedule/dismiss/answer).
+ * Parse a Telegram reply into a structured intent: a comment for the card (an answer to an open
+ * question, or the word `release`), or an Operate decision (fix/schedule/dismiss). No reply approves
+ * anything: a plan and a release go on when a question is answered, not on a label.
  */
 function parseTelegramReplyText(rawText, trackedStage = null) {
   const text = String(rawText || '').trim();
@@ -17,14 +19,17 @@ function parseTelegramReplyText(rawText, trackedStage = null) {
   let explicitCardShort = null;
   let body = text;
 
-  const cmdMatch = text.match(/^\/(approve|fix|schedule|dismiss|answer)\s+#?(\d+)(?:\s+([\s\S]*))?$/i);
+  const cmdMatch = text.match(/^\/(release|approve|fix|schedule|dismiss|answer)\s+#?(\d+)(?:\s+([\s\S]*))?$/i);
   if (cmdMatch) {
     explicitCardShort = Number(cmdMatch[2]);
     const cmd = cmdMatch[1].toLowerCase();
     const rest = (cmdMatch[3] || '').trim();
+    // `/release 12` writes the comment whose first word is `release`; `/approve` and `/answer` are plain comments.
+    if (cmd === 'release') return { cardShort: explicitCardShort, action: 'comment', text: rest ? `release ${rest}` : 'release' };
+    const isComment = cmd === 'answer' || cmd === 'approve';
     return {
       cardShort: explicitCardShort,
-      action: cmd === 'answer' ? 'comment' : cmd,
+      action: isComment ? 'comment' : cmd,
       text: rest || cmd,
     };
   }
@@ -36,9 +41,7 @@ function parseTelegramReplyText(rawText, trackedStage = null) {
   }
 
   let action = 'comment';
-  if ((trackedStage === 'plan' || trackedStage === 'deploy') && /^(approve|approved|ok|lgtm|yes|go|deploy)\b/i.test(body)) {
-    action = 'approve';
-  } else if (trackedStage === 'operate') {
+  if (trackedStage === 'operate') {
     if (/^(fix|decision:fix)\b/i.test(body)) action = 'fix';
     else if (/^(schedule|decision:schedule)\b/i.test(body)) action = 'schedule';
     else if (/^(dismiss|decision:dismiss)\b/i.test(body)) action = 'dismiss';
@@ -237,6 +240,7 @@ class TelegramClient {
           const labels = (found.labels || []).map((l) => l.name);
           if (labels.includes('incident') || labels.includes('ai-diagnosed')) targetStage = 'operate';
           else if (labels.includes('release-ready')) targetStage = 'deploy';
+          else if (labels.includes('ai-verify-waiting')) targetStage = 'verify';
           else if (labels.includes('ai-planned')) targetStage = 'plan';
           else targetStage = 'define';
         }
@@ -258,13 +262,10 @@ class TelegramClient {
         const comment = `**Human Reply (Telegram @${senderName})**\n\n${finalParsed.text}`;
         await trello.addComment(targetCardId, comment);
 
-        let confirmation = `✅ Recorded reply on Trello #${targetCardShort}. Continuing workflow on next stage.`;
-        if (finalParsed.action === 'approve' && targetStage === 'plan') {
-          await trello.addLabelToCard(targetCardId, 'plan:approved', 'green');
-          confirmation = `✅ Added \`plan:approved\` to #${targetCardShort}. Continuing Build.`;
-        } else if (finalParsed.action === 'approve' && targetStage === 'deploy') {
-          await trello.addLabelToCard(targetCardId, 'release:approved', 'lime');
-          confirmation = `✅ Added \`release:approved\` to #${targetCardShort}. Continuing Deploy.`;
+        // The reply is a comment on the card: the stage that asked reads it as the team's answer.
+        let confirmation = `✅ Recorded reply on Trello #${targetCardShort}. The stage that asked reads it on the next poll.`;
+        if (targetStage === 'deploy' && !/^\s*release\b(?!-)/i.test(finalParsed.text)) {
+          confirmation = `✅ Recorded reply on Trello #${targetCardShort}. To release, the reply must start with the word "release".`;
         } else if (['fix', 'schedule', 'dismiss'].includes(finalParsed.action) && targetStage === 'operate') {
           await trello.addLabelToCard(targetCardId, `decision:${finalParsed.action}`, 'orange');
           confirmation = `✅ Added \`decision:${finalParsed.action}\` to #${targetCardShort}.`;

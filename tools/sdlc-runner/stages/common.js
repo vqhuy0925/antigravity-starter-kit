@@ -2,8 +2,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
-const { verifyWorktreeRails, commitAsAiAgent } = require('../lib/rails');
+const { runCommand } = require('../lib/proc');
+const { verifyWorktreeRails } = require('../lib/rails');
 
 /** Create a URL-safe 1-3 word slug from a card title. */
 function slugifyTitle(title) {
@@ -40,22 +40,9 @@ function readOptionalJson(filePath) {
   return JSON.parse(raw);
 }
 
-/** Run a shell command (like npm test, E2E suite, or deploy script) in cwd. */
-function runShellCommand(command, cwd, timeoutMs = 10 * 60 * 1000, extraEnv = null) {
-  const res = spawnSync(command, {
-    cwd,
-    shell: true,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    maxBuffer: 20 * 1024 * 1024,
-    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
-  });
-  return {
-    ok: res.status === 0,
-    exitCode: res.status ?? 1,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
-  };
+/** Run a shell command (like npm test, E2E suite, or deploy script) in cwd. Async; see `runCommand`. */
+function runShellCommand(command, cwd, timeoutMs = 10 * 60 * 1000, extraEnv = null, logPath = null) {
+  return runCommand({ command, cwd, timeoutMs, env: extraEnv, logPath });
 }
 
 /** Return true if a repo-relative file path looks like a frontend UI file. */
@@ -92,6 +79,12 @@ function getProjectRepos(proj) {
       baseBranch: proj.repos[key].baseBranch || proj.baseBranch || 'main',
       checkCommand: proj.repos[key].checkCommand || proj.checkCommand || 'npm test',
       e2eCommand: proj.repos[key].e2eCommand || null,
+      setupCommand: proj.repos[key].setupCommand || null,
+      preflight: proj.repos[key].preflight || [],
+      generatedPaths: proj.repos[key].generatedPaths || [],
+      protectedPaths: proj.repos[key].protectedPaths || [],
+      checkTimeoutMinutes: proj.repos[key].checkTimeoutMinutes,
+      e2eTimeoutMinutes: proj.repos[key].e2eTimeoutMinutes,
       relDir: key,
       isDocsRepo: key === docsKey,
     }));
@@ -103,6 +96,12 @@ function getProjectRepos(proj) {
       baseBranch: proj.baseBranch || 'main',
       checkCommand: proj.checkCommand || 'npm test',
       e2eCommand: proj.e2eCommand || null,
+      setupCommand: proj.setupCommand || null,
+      preflight: proj.preflight || [],
+      generatedPaths: proj.generatedPaths || [],
+      protectedPaths: proj.protectedPaths || [],
+      checkTimeoutMinutes: proj.checkTimeoutMinutes,
+      e2eTimeoutMinutes: proj.e2eTimeoutMinutes,
       relDir: '',
       isDocsRepo: true,
     },
@@ -247,12 +246,15 @@ function removeProjectWorktrees({ gh, proj, worktreePath }) {
   }
 }
 
-/** Verify worktree rails across all repos in a stage workspace. */
-function verifyProjectRails({ gh, proj, worktrees, stage, storySlug }) {
+/**
+ * Verify worktree rails across all repos in a stage workspace.
+ * When changedByRepo is given, judge those files instead of everything dirty in the tree.
+ */
+function verifyProjectRails({ gh, proj, worktrees, stage, storySlug, changedByRepo: given }) {
   const violations = [];
   const changedByRepo = {};
   for (const wt of worktrees) {
-    const changed = gh.getChangedFiles(wt.wtPath);
+    const changed = given ? given[wt.key] || [] : gh.getChangedFiles(wt.wtPath);
     changedByRepo[wt.key] = changed;
     if (changed.length === 0) continue;
 
@@ -271,6 +273,7 @@ function verifyProjectRails({ gh, proj, worktrees, stage, storySlug }) {
       changedFiles: changed,
       stage,
       docsDir: wt.isDocsRepo ? proj.docsDir : '__none__',
+      adrDir: wt.isDocsRepo ? proj.adrDir || 'docs/adr' : null,
       storySlug,
     });
     if (!res.ok) {
@@ -280,27 +283,6 @@ function verifyProjectRails({ gh, proj, worktrees, stage, storySlug }) {
     }
   }
   return { ok: violations.length === 0, violations, changedByRepo };
-}
-
-/** Commit and push only the repo worktrees that actually have staged changes. */
-function commitAndPushWorktrees({ gh, worktrees, branchName, message, model, harnessVersion, runBy, cli }) {
-  const pushed = [];
-  for (const wt of worktrees) {
-    const committed = commitAsAiAgent({
-      ghClient: gh,
-      worktreePath: wt.wtPath,
-      message,
-      model,
-      harnessVersion,
-      runBy,
-      cli,
-    });
-    if (committed) {
-      gh.pushBranch(wt.wtPath, branchName);
-      pushed.push(wt.key);
-    }
-  }
-  return pushed;
 }
 
 /** Count commits ahead of origin/<baseBranch> for a repo worktree. */
@@ -313,7 +295,42 @@ function countCommitsAhead(gh, wtPath, baseBranch) {
   }
 }
 
+function mergeInProgress(gh, cwd) {
+  try {
+    gh.git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], cwd);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Bring a stage worktree to the current `origin/<baseBranch>` (fetched when the worktree was created).
+ * A branch with no commits of its own (a leftover of an earlier run) is fast-forwarded. A branch with
+ * commits of its own: with `commitMerge`, the base is merged in (`--no-commit`; a conflict throws) and
+ * `commitMerge(wt)` commits it; without, the worktree is detached at the base and the branch is left as
+ * it was. In dryRun the worktree is detached first, so no branch moves. Returns what was done.
+ */
+function startFromBase({ gh, wt, dryRun = false, commitMerge = null }) {
+  const base = `origin/${wt.baseBranch}`;
+  if (dryRun) gh.git(['checkout', '--detach'], wt.wtPath);
+  const ahead = Number(gh.git(['rev-list', '--count', `${base}..HEAD`], wt.wtPath) || 0);
+  if (ahead === 0) {
+    gh.git(['merge', '--ff-only', base], wt.wtPath);
+    return 'fast-forward';
+  }
+  if (!commitMerge) {
+    gh.git(['checkout', '--detach', base], wt.wtPath);
+    return 'detached';
+  }
+  gh.git(['-c', 'user.name=AI Agent', '-c', 'user.email=ai-agent@noreply.local', 'merge', '--no-commit', '--no-ff', base], wt.wtPath);
+  if (mergeInProgress(gh, wt.wtPath)) commitMerge(wt);
+  return 'merged';
+}
+
 module.exports = {
+  mergeInProgress,
+  startFromBase,
   slugifyTitle,
   getStoryBranch,
   getStoryFolderName,
@@ -330,6 +347,5 @@ module.exports = {
   createProjectWorktrees,
   removeProjectWorktrees,
   verifyProjectRails,
-  commitAndPushWorktrees,
   countCommitsAhead,
 };

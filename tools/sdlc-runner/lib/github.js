@@ -2,7 +2,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const { spawnSync } = require('child_process');
+const { formatCommandError } = require('./failure');
 
 /**
  * Git + GitHub (`gh`) CLI wrapper with injectable execFn for testing.
@@ -31,7 +33,7 @@ class GitHubClient {
   git(args, cwd, env = null) {
     const res = this.execFn(this.gitBin, args, { cwd, env });
     if (res.status !== 0) {
-      throw new Error(`git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+      throw new Error(formatCommandError(this.gitBin, args, res));
     }
     return res.stdout.trim();
   }
@@ -39,7 +41,7 @@ class GitHubClient {
   gh(args, cwd) {
     const res = this.execFn(this.ghBin, args, { cwd });
     if (res.status !== 0) {
-      throw new Error(`gh ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+      throw new Error(formatCommandError(this.ghBin, args, res));
     }
     return res.stdout.trim();
   }
@@ -52,14 +54,38 @@ class GitHubClient {
     }
     this.git(['fetch', 'origin', '--prune'], repoPath);
 
+    this.git(['worktree', 'prune'], repoPath);
+
     const remoteCheck = this.execFn(this.gitBin, ['ls-remote', '--heads', 'origin', branchName], { cwd: repoPath });
-    if (remoteCheck.status === 0 && remoteCheck.stdout.trim()) {
+    const remoteExists = remoteCheck.status === 0 && Boolean(remoteCheck.stdout.trim());
+    const ok = (args) => this.execFn(this.gitBin, args, { cwd: repoPath }).status === 0;
+    const localExists = ok(['rev-parse', '--verify', '--quiet', `refs/heads/${branchName}`]);
+    // Unpushed checkpoints must survive: reuse the local branch unless it is strictly behind the remote
+    // (an ancestor of it, not equal). A diverged branch is kept too, never reset.
+    const localBehindRemote = localExists && remoteExists
+      && ok(['merge-base', '--is-ancestor', `refs/heads/${branchName}`, `origin/${branchName}`])
+      && !ok(['merge-base', '--is-ancestor', `origin/${branchName}`, `refs/heads/${branchName}`]);
+
+    if (localExists && !localBehindRemote) {
+      this.git(['worktree', 'add', worktreePath, branchName], repoPath);
+    } else if (remoteExists) {
       this.git(['worktree', 'add', '-B', branchName, worktreePath, `origin/${branchName}`], repoPath);
     } else if (fromOrigin) {
       this.git(['worktree', 'add', '-B', branchName, worktreePath, `origin/${baseBranch}`], repoPath);
     } else {
       this.git(['worktree', 'add', '-B', branchName, worktreePath, baseBranch], repoPath);
     }
+    return worktreePath;
+  }
+
+  /** A worktree at `ref` with no branch. An old one at the same path (a crashed run) is removed first. */
+  createDetachedWorktree({ repoPath, worktreePath, ref }) {
+    fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+    if (fs.existsSync(worktreePath)) {
+      this.execFn(this.gitBin, ['worktree', 'remove', '--force', worktreePath], { cwd: repoPath });
+    }
+    this.git(['worktree', 'prune'], repoPath);
+    this.git(['worktree', 'add', '--detach', worktreePath, ref], repoPath);
     return worktreePath;
   }
 
@@ -72,22 +98,26 @@ class GitHubClient {
     this.git(['push', '-u', 'origin', branchName], worktreePath);
   }
 
-  /** Return changed files relative to worktree root (staged + unstaged + individual untracked files). */
+  /**
+   * Return changed files relative to worktree root (staged + unstaged + individual untracked files).
+   * Uses NUL-separated output, so paths come back as they are on disk (no quotes, no octal escapes).
+   */
   getChangedFiles(worktreePath) {
-    const res = this.execFn(this.gitBin, ['status', '--porcelain', '-uall'], { cwd: worktreePath });
+    const args = ['status', '--porcelain=v1', '-z', '-uall'];
+    const res = this.execFn(this.gitBin, args, { cwd: worktreePath });
     if (res.status !== 0) {
-      throw new Error(`git status --porcelain -uall failed: ${res.stderr || res.stdout}`);
+      throw new Error(formatCommandError(this.gitBin, args, res));
     }
-    const raw = (res.stdout || '').replace(/\r?\n$/, '');
-    if (!raw) return [];
-    return raw
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const entry = line.slice(3).trim();
-        const renamed = entry.includes(' -> ') ? entry.split(' -> ').pop() : entry;
-        return renamed.replace(/^"(.*)"$/, '$1');
-      });
+    const entries = (res.stdout || '').split('\0');
+    const files = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      files.push(entry.slice(3));
+      // For a rename or copy the next entry is the old name: skip it.
+      if (entry[0] === 'R' || entry[0] === 'C' || entry[1] === 'R' || entry[1] === 'C') i++;
+    }
+    return files;
   }
 
   /** Create a PR if none exists for branchName, or return existing PR URL. */
@@ -102,23 +132,40 @@ class GitHubClient {
       if (parsed.length > 0) return parsed[0];
     }
 
-    const baseArgs = ['pr', 'create', '--base', baseBranch, '--head', branchName, '--title', title, '--body', body];
-    const args = [...baseArgs];
-    for (const label of labels) {
-      // Best-effort ensure label exists in repo; ignore failure (e.g. read-only token)
-      this.execFn(this.ghBin, ['label', 'create', label, '--force'], { cwd: worktreePath });
-      args.push('--label', label);
-    }
+    const bodyFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sdlc-pr-')), 'body.md');
+    fs.writeFileSync(bodyFile, body, 'utf8');
     try {
-      const url = this.gh(args, worktreePath);
-      return { url, number: null, state: 'OPEN' };
-    } catch (err) {
-      if (labels.length > 0 && /could not add label/i.test(String(err.message || err))) {
-        const url = this.gh(baseArgs, worktreePath);
-        return { url, number: null, state: 'OPEN' };
+      const baseArgs = ['pr', 'create', '--base', baseBranch, '--head', branchName, '--title', title, '--body-file', bodyFile];
+      const args = [...baseArgs];
+      for (const label of labels) {
+        // Best-effort ensure label exists in repo; ignore failure (e.g. read-only token)
+        this.execFn(this.ghBin, ['label', 'create', label, '--force'], { cwd: worktreePath });
+        args.push('--label', label);
       }
-      throw err;
+      try {
+        const url = this.gh(args, worktreePath);
+        return { url, number: null, state: 'OPEN' };
+      } catch (err) {
+        if (labels.length > 0 && /could not add label/i.test(String(err.message || err))) {
+          const url = this.gh(baseArgs, worktreePath);
+          return { url, number: null, state: 'OPEN' };
+        }
+        throw err;
+      }
+    } finally {
+      fs.rmSync(path.dirname(bodyFile), { recursive: true, force: true });
     }
+  }
+
+  /** State of the newest PR for a branch: 'OPEN' | 'MERGED' | 'CLOSED' | null. */
+  getPullRequestState({ cwd, branchName, baseBranch }) {
+    const out = this.gh(
+      ['pr', 'list', '--head', branchName, '--base', baseBranch, '--state', 'all', '--json', 'state,number,url', '--limit', '1'],
+      cwd
+    );
+    if (!out) return null;
+    const parsed = JSON.parse(out);
+    return parsed.length > 0 ? parsed[0].state : null;
   }
 
   addPrLabels(cwd, prRef, labels = []) {

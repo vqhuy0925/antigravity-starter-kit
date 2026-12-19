@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { findSecret } = require('../../../hooks/secret-scan');
+const { isDecisionRecordPath } = require('./knowledge');
 
 /**
  * Convert a simple wildcard pattern (`*` matches anything including `/`) into a RegExp.
@@ -17,33 +18,45 @@ function matchesAny(filePath, patterns) {
   return patterns.some((p) => globToRegex(p).test(norm));
 }
 
+const TEST_FILE_PATTERNS = [
+  '*.test.*',
+  '*.spec.*',
+  '*Test.java',
+  '*Tests.java',
+  'test/*',
+  'tests/*',
+  'src/test/*',
+  '*/src/test/*',
+  'e2e/*',
+];
+
+function isTestFile(filePath) {
+  return matchesAny(filePath, TEST_FILE_PATTERNS);
+}
+
 /**
  * Check whether a modified path is permitted for a given SDLC stage.
  */
-function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', storySlug = '' } = {}) {
+function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', storySlug = '', adrDir = null } = {}) {
   const norm = filePath.replace(/\\/g, '/');
   if (norm === '.git' || norm.startsWith('.git/')) return false;
   if (norm.startsWith('.define/')) return true;
 
   const storyPrefix = storySlug ? `${docsDir}/${storySlug}/` : `${docsDir}/`;
+  // An answer that decides for the whole project is recorded as a decision record, outside the story folder.
+  const isDecision = Boolean(adrDir) && isDecisionRecordPath(norm, adrDir);
 
   switch (stage) {
     case 'define':
-    case 'design':
       return norm.startsWith(storyPrefix);
+    case 'design':
+      return norm.startsWith(storyPrefix) || isDecision;
     case 'build-plan':
       return (
         norm.startsWith(storyPrefix) ||
+        isDecision ||
+        isTestFile(norm) ||
         matchesAny(norm, [
-          '*.test.*',
-          '*.spec.*',
-          '*Test.java',
-          '*Tests.java',
-          'test/*',
-          'tests/*',
-          'src/test/*',
-          '*/src/test/*',
-          'e2e/*',
           'package.json',
           'package-lock.json',
           'build.gradle',
@@ -57,9 +70,12 @@ function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', stor
       );
     case 'build':
     case 'fix':
+    case 'answer':
+    case 'repair':
       return true;
     case 'review':
     case 'route':
+    case 'spec-check':
     case 'deploy':
     case 'operate':
       return false; // Read-only outside .define/
@@ -77,10 +93,10 @@ function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', stor
 /**
  * Scan changed files in worktree for scope violations and hardcoded secrets.
  */
-function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, storySlug }) {
+function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, storySlug, adrDir = null }) {
   const violations = [];
   for (const file of changedFiles) {
-    if (!isPathAllowedForStage(file, stage, { docsDir, storySlug })) {
+    if (!isPathAllowedForStage(file, stage, { docsDir, storySlug, adrDir })) {
       violations.push(`Out-of-scope file for stage '${stage}': ${file}`);
       continue;
     }
@@ -97,14 +113,10 @@ function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, story
 }
 
 /**
- * Commit staged changes as AI Agent with mandatory Level 4 trailers.
- * Always excludes `.define/` temporary runner files from git history.
+ * Commit what is already staged, as AI Agent, with the Level 4 trailers.
+ * Identity comes from git config when set, else AI Agent <ai-agent@noreply.local>.
  */
-function commitAsAiAgent({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli = 'agy' }) {
-  ghClient.git(['add', '-A', '--', '.', ':!.define'], worktreePath);
-  const staged = ghClient.git(['diff', '--cached', '--name-only'], worktreePath);
-  if (!staged) return false;
-
+function commitWithAiIdentity({ ghClient, worktreePath, message, model, harnessVersion, runBy, cli = 'agy' }) {
   const toolLabel = cli === 'gemini' ? 'Gemini CLI' : 'Antigravity CLI (agy)';
   const fullMessage = [
     message,
@@ -131,7 +143,6 @@ function commitAsAiAgent({ ghClient, worktreePath, message, model, harnessVersio
     ['-c', `user.name=${authorName}`, '-c', `user.email=${authorEmail}`, 'commit', '-m', fullMessage],
     worktreePath
   );
-  return true;
 }
 
 module.exports = {
@@ -139,5 +150,6 @@ module.exports = {
   matchesAny,
   isPathAllowedForStage,
   verifyWorktreeRails,
-  commitAsAiAgent,
+  commitWithAiIdentity,
+  isTestFile,
 };

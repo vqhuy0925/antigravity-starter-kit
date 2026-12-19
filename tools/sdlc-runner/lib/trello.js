@@ -1,7 +1,12 @@
 'use strict';
 
+const { isTeamNote, isFailureNote } = require('./team');
+
 const AI_COMMENT_PREFIX = '**AI Agent —';
 const NO_OPEN_QUESTIONS_MARKER = '<!-- ai-sdlc:no-open-questions -->';
+/** The comments of Define and Design start with these; the team's replies are counted from them. */
+const DEFINE_MARKER = `${AI_COMMENT_PREFIX} Define`;
+const DESIGN_MARKER = `${AI_COMMENT_PREFIX} Design`;
 
 /**
  * Zero-dependency Trello REST client using native fetch.
@@ -99,9 +104,24 @@ class TrelloClient {
     return created;
   }
 
+  /**
+   * Add a label. When the add fails, the card's labels are read: a label already on the card is done
+   * (whatever Trello answers for a second add); otherwise, or when the read fails too, the add's error.
+   */
   async addLabelToCard(cardId, labelName, color = 'sky') {
     const label = await this.ensureLabel(labelName, color);
-    await this.request('POST', `/cards/${cardId}/idLabels`, { value: label.id });
+    try {
+      await this.request('POST', `/cards/${cardId}/idLabels`, { value: label.id });
+    } catch (err) {
+      let onCard = false;
+      try {
+        const card = await this.request('GET', `/cards/${cardId}`, { fields: 'idLabels' });
+        onCard = Boolean(card && Array.isArray(card.idLabels) && card.idLabels.includes(label.id));
+      } catch (_) {
+        // The add's own error is the one to report.
+      }
+      if (!onCard) throw err;
+    }
     return label;
   }
 
@@ -209,18 +229,29 @@ function hasCardProjectLabel(card) {
   return (card.labels || []).some((l) => l.name && l.name.startsWith('project:'));
 }
 
-/** Determine whether a Defined card is ready for the Design stage. */
-function isDesignReady(comments) {
-  if (!comments || comments.length === 0) return false;
-  // Trello returns comments newest-first; skip AI failure comments so retries still see the human's answer.
-  const newest = comments.find((c) => !String(c.text || '').startsWith(`${AI_COMMENT_PREFIX} Design failed`));
+/**
+ * Is a Defined card ready for the Design stage? The conversation is the Define comment, the Design
+ * stage's own comments and what the team wrote: ready when its newest part is a comment from a person
+ * in the team, or a Define comment the runner marked as having no open question. A comment from outside
+ * the team starts nothing, and neither does an AI comment of another stage or a failure report.
+ */
+function isDesignReady(comments, team = []) {
+  const talk = (comments || []).filter((c) => {
+    if (isTeamNote(c, team)) return true;
+    const text = String((c && c.text) || '');
+    return !isFailureNote(c) && (text.startsWith(DEFINE_MARKER) || text.startsWith(DESIGN_MARKER));
+  });
+  // Trello returns comments newest first.
+  const newest = talk[0];
   if (!newest) return false;
-  if (!newest.text.startsWith(AI_COMMENT_PREFIX)) return true;
-  return newest.text.includes(NO_OPEN_QUESTIONS_MARKER);
+  if (isTeamNote(newest, team)) return true;
+  return newest.text.startsWith(DEFINE_MARKER) && newest.text.includes(NO_OPEN_QUESTIONS_MARKER);
 }
 
 module.exports = {
   AI_COMMENT_PREFIX,
+  DEFINE_MARKER,
+  DESIGN_MARKER,
   NO_OPEN_QUESTIONS_MARKER,
   TrelloClient,
   getCardProject,
