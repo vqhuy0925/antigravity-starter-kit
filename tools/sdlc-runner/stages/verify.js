@@ -10,6 +10,10 @@ const { runStage } = require('../lib/stage-engine');
 const { matchesAny, commitWithAiIdentity, isTestFile } = require('../lib/rails');
 const { StageFailure, tailOutput } = require('../lib/failure');
 const { reportBaseRed } = require('../lib/base-defect');
+const { teamOrNobody, isAiNote, replyNotes, hasReply, hasMarker } = require('../lib/team');
+const { QUESTION_MARKERS, listQuestions, readQuestions, addStageQuestions, questionLine } = require('../lib/questions');
+const { isDecisionRecordPath } = require('../lib/knowledge');
+const { questionsFile, commitQuestions, stageReport, HOW_TO_ANSWER } = require('./ask');
 const {
   getStoryBranch,
   getStoryFolderName,
@@ -24,6 +28,9 @@ const {
 } = require('./common');
 
 const ROUTE_ASPECTS = ['spec', 'security', 'scope', 'ux'];
+const VERIFY_MARKER = QUESTION_MARKERS.Verify;
+/** The review asked the team and the story waits for an answer. */
+const WAITING_LABEL = 'ai-verify-waiting';
 const AI_IDENTITY = ['-c', 'user.name=AI Agent', '-c', 'user.email=ai-agent@noreply.local'];
 // The lines git writes around a conflict: `<<<<<<< ours`, `=======`, `>>>>>>> theirs`.
 const CONFLICT_MARKER = /^(?:<<<<<<<|>>>>>>>)(?: |\r?$)|^=======\r?$/m;
@@ -161,13 +168,46 @@ function readVote(file, aspect) {
   return { aspect, verdict: 'human', humanChecks: [{ reason: 'unverifiable', detail: 'Missing route.json' }] };
 }
 
+/** Where the commits the review team voted on are kept while a story waits: outside every worktree. */
+function waitingRecordPath(config, card) {
+  return path.join(config.logDir, 'verdicts', `${card.idShort}-waiting.json`);
+}
+
+function readWaitingRecord(config, card) {
+  try {
+    return readOptionalJson(waitingRecordPath(config, card));
+  } catch (_) {
+    return null;
+  }
+}
+
 /**
  * Verify stage (spec 3.3): merge the base, `check`, `e2e-all`, then the read-only review, one fix round
- * for serious findings with the gates again, the specialist route, and the pull requests.
+ * for serious findings with the gates again, the review team's votes, and the pull requests.
+ * No person approves a pull request. Every vote `merge` and every rail held: `route:agent`, and the
+ * runner merges at the reviewed commit when `autoMerge` is on (off: the pull request is left for a
+ * person in the team to merge). Anything else is asked: each reason is an open question of the Verify
+ * stage in `questions.md` (`[Verify: <reason>]`) and the story waits (`ai-verify-waiting`). When a
+ * person in the team answers, the answer agent (`ANSWER.md`) records it and changes code only when the
+ * answer asks: code unchanged, the story goes on at once; code changed, the check and the whole review again.
  * The shared lifecycle (claim, worktrees, rails, checkpoints, repair rounds, push, failure report) is `runStage`.
- * Verify never merges a pull request.
  */
 async function runVerifyStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false, state = null, runCmd = null }) {
+  const team = teamOrNobody(config);
+  let cardComments = null;
+  let answerNotes = null;
+  if (hasLabel(card, WAITING_LABEL)) {
+    // A story that waits takes no worktree and no agent until a person in the team replied.
+    cardComments = await trello.getCardComments(card.id);
+    if (hasMarker(cardComments, VERIFY_MARKER)) {
+      if (!hasReply(cardComments, VERIFY_MARKER, team)) {
+        return { status: 'waiting', reason: 'waiting for an answer from the team on the open questions of the review' };
+      }
+      answerNotes = replyNotes(cardComments, VERIFY_MARKER, team);
+    }
+  }
+  const answering = Boolean(answerNotes);
+
   const proj = getProjectConfig(config, getCardProject(card, config.defaultProject));
   const branchName = getStoryBranch(config, card);
   const storySlug = getStoryFolderName(card);
@@ -327,14 +367,46 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
     return { ok: true };
   };
 
-  // The specialist votes (autoMerge only) on the final commit; the gates before it are green.
+  /** Did anything but the story's documents (and decision records) change since the reviewed commits? */
+  const codeChangedSince = (run, record) => {
+    if (!record || !record.heads) return true;
+    for (const wt of run.worktrees) {
+      const from = record.heads[wt.key];
+      if (!from) return true;
+      let names;
+      try {
+        names = gitPaths(gh, wt, ['diff', '--name-only', from, 'HEAD']);
+      } catch (_) {
+        return true;
+      }
+      const prefix = `${proj.docsDir}/${storySlug}/`;
+      const isDoc = (f) => wt.isDocsRepo && (f.startsWith(prefix) || isDecisionRecordPath(f, proj.adrDir || 'docs/adr'));
+      if (names.some((f) => !isDoc(f.replace(/\\/g, '/')))) return true;
+    }
+    return false;
+  };
+
+  // After the answer agent: code unchanged, the reviewed commit still stands and nothing runs again.
+  const answeredStep = async (run) => {
+    if (!answering) return null;
+    run.data.codeChanged = dryRun ? false : codeChangedSince(run, readWaitingRecord(config, card));
+    if (!run.data.codeChanged) {
+      run.data.route = { route: 'route:human', railFailures: [], voteFailures: [], questions: [], answered: true };
+    }
+    return null;
+  };
+  /** The gates, the review and the votes run on a first pass, and again when an answer changed code. */
+  const reviewStands = (run) => answering && run.data.codeChanged === false;
+
+  // The review team votes on the final commit, for any kind of work; the gates before it are green.
   const routeStep = async (run) => {
+    if (reviewStands(run)) return null;
     const facts = diffFacts(gh, run.worktrees);
     run.data.diffStat = facts.diffStat;
     const screenshots = collectEvidenceScreenshots(run.worktreePath);
     run.data.screenshots = screenshots;
-    let route = { route: 'route:human', railFailures: [] };
-    if (proj.autoMerge) {
+    let route;
+    {
       const votes = [];
       const votePath = path.join(run.worktreePath, '.define', 'route.json');
       for (const aspect of ROUTE_ASPECTS) {
@@ -353,21 +425,53 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
         votes,
         diffLines: facts.totalDiffLines,
         maxLines: config.autoMergeMaxLines,
-        escalatedPlan: hasLabel(card, 'ai-planned'),
         checksGreen: true,
         cleanMerge: run.data.cleanMerge !== false,
         uiChanged: facts.uiChanged,
         hasScreenshots: screenshots.length > 0,
-        isDefectFix: hasLabel(card, 'decision:fix'),
       });
+      run.data.votes = votes;
     }
+    const moreRails = [];
     if (facts.uiChanged && screenshots.length > 0 && screenshots.every((s) => /-login\.png$/i.test(s.name))) {
-      route.railFailures = [
-        ...(route.railFailures || []),
-        'Only login smoke screenshots found; add feature-specific E2E spec & screenshots',
-      ];
+      moreRails.push(['a UI change has its screenshots', 'Only login smoke screenshots found; add feature-specific E2E spec & screenshots']);
+    }
+    // Everyone who wrote on the card is in the team: text from anyone else may have steered the work.
+    const comments = cardComments || (dryRun ? [] : await trello.getCardComments(card.id)) || [];
+    const outsiders = [...new Set(comments.filter((c) => !isAiNote(c) && c.author && !team.includes(c.author)).map((c) => c.author))];
+    if (outsiders.length > 0) {
+      moreRails.push(['everyone who wrote on the card is in the team', `${outsiders.length} author(s) of comments on the card are not in the team`]);
+    }
+    // No dependency, config, CI or deploy file: the story changed only source, tests and its documents.
+    const protectedTouched = run.worktrees.flatMap((wt) => protectedLines(gh, wt));
+    if (protectedTouched.length > 0) {
+      moreRails.push(['only source, tests and the story documents changed', protectedTouched.join('; ')]);
+    }
+    for (const [name, detail] of moreRails) {
+      route.railFailures.push(detail);
+      route.questions.push(`rail: ${name}: ${detail}`);
+      route.route = 'route:human';
     }
     run.data.route = route;
+    return null;
+  };
+
+  /**
+   * What the review team could not decide becomes open questions of the Verify stage, written and
+   * committed by the runner. The same text is asked once: a point a person already answered is decided.
+   */
+  const questionStep = async (run) => {
+    if (dryRun) return null;
+    const route = run.data.route;
+    const qPath = questionsFile(run, proj, storySlug);
+    const asked = route.route === 'route:agent' ? [] : addStageQuestions(qPath, 'Verify', route.questions || [], { create: true });
+    if (asked.length > 0) {
+      commitQuestions(run, { proj, storySlug, stage: 'verify', message: `docs(${proj.name}): the review asks ${asked.join(', ')} for #${card.idShort}` });
+    }
+    const all = listQuestions(readQuestions(qPath), 'Verify');
+    run.data.open = all.filter((q) => q.open);
+    // A story the team was asked about stays traceable as such, also when the second review is clean.
+    if (all.length > 0) route.route = 'route:human';
     return null;
   };
 
@@ -376,7 +480,7 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
     run.data.fixRan = hasSeriousFindings(run);
     return !run.data.fixRan;
   };
-  const noFix = (run) => !run.data.fixRan;
+  const noFix = (run) => reviewStands(run) || !run.data.fixRan;
 
   return runStage({
     name: 'verify',
@@ -388,16 +492,28 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
     fromOrigin: false,
     preflight: 'repo',
     steps: [
-      { type: 'gate', name: 'merge-base', keepsTree: true, run: mergeBaseGate },
-      { type: 'gate', name: 'check', blameBase: true, run: checkGate },
-      { type: 'gate', name: 'e2e-all', run: e2eGate },
-      { type: 'agent', name: 'review', stage: 'review', skill: 'sdlc-verify', readOnly: true, files: agentFiles },
+      {
+        // A person in the team answered: the answers are recorded, and code changes only when one asks.
+        type: 'agent',
+        name: 'answer',
+        stage: 'answer',
+        skill: 'sdlc-verify',
+        skipIf: () => !answering,
+        commitMessage: `docs(${proj.name}): answers recorded for the review of #${card.idShort}`,
+        files: () => ({ ...agentFiles(), 'notes.json': answerNotes }),
+      },
+      { type: 'runner', name: 'answer-recorded', run: answeredStep },
+      { type: 'gate', name: 'merge-base', keepsTree: true, skipIf: reviewStands, run: mergeBaseGate },
+      { type: 'gate', name: 'check', blameBase: true, skipIf: reviewStands, run: checkGate },
+      { type: 'gate', name: 'e2e-all', skipIf: reviewStands, run: e2eGate },
+      // The reviewer session only reads; the fixer is a new session. The reviewer never fixes.
+      { type: 'agent', name: 'review', stage: 'review', skill: 'sdlc-verify', readOnly: true, skipIf: reviewStands, files: agentFiles },
       {
         type: 'agent',
         name: 'fix',
         stage: 'fix',
         skill: 'sdlc-verify',
-        skipIf: decideFix,
+        skipIf: (run) => reviewStands(run) || decideFix(run),
         repairBudget: 1,
         countsAsRepair: true,
         commitMessage: `fix(${proj.name}): address review findings for #${card.idShort}`,
@@ -407,6 +523,7 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
       { type: 'gate', name: 'check', blameBase: true, skipIf: noFix, run: checkGate },
       { type: 'gate', name: 'e2e-all', skipIf: noFix, run: e2eGate },
       { type: 'runner', name: 'route', run: routeStep },
+      { type: 'runner', name: 'review-questions', run: questionStep },
     ],
     onBaseRed: (run, failure) => reportBaseRed(ctx, proj, failure, [{ key: failure.repos[0], sha: failure.sha, output: failure.output }]),
     nextOnFailure: 'Read the log, then remove the `ai-verify-failed` label to run Verify again.',
@@ -434,20 +551,83 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
       const uploadedFiles = await uploadVerifyEvidence({
         trello, card, worktreePath, prUrls, route, diffStat: run.data.diffStat,
       });
-
-      await trello.addLabelToCard(card.id, 'ai-verified', 'green');
-      await trello.addLabelToCard(card.id, route.route, route.route === 'route:agent' ? 'sky' : 'orange');
-      await trello.moveCardToList(card.id, config.trello.lists.verified);
-      const lines = [
-        `**AI Agent — Ready to Test (#${card.idShort})**`,
-        '',
-        `PR(s): ${prUrls.length ? prUrls.join(' | ') : branchName}`,
-        `Route: \`${route.route}\``,
-        ...(uploadedFiles.length ? [`Evidence: ${uploadedFiles.map((f) => `\`${f}\``).join(', ')}`] : []),
+      const prList = prUrls.length ? prUrls.join(' | ') : branchName;
+      const reviewLine = route.answered
+        ? 'the answers are recorded in `questions.md`; they changed no code, so the reviewed commit stands and nothing was run again.'
+        : `the base branch is merged in and the checks are green; a reviewer session that only reads reviewed the change${run.data.fixRan ? ', a separate fixer session fixed its serious findings and the checks ran again' : ''}; the review team (${ROUTE_ASPECTS.join(', ')}) voted on the final commit.`;
+      const extra = [
         ...(route.railFailures.length ? [`Rails: ${route.railFailures.join('; ')}`] : []),
         ...(run.restored.length ? [`Restored after review: ${run.restored.join(', ')}`] : []),
       ];
-      await trello.addComment(card.id, lines.join('\n'));
+      const details = `PR(s): ${prList}${uploadedFiles.length ? `; evidence: ${uploadedFiles.map((f) => `\`${f}\``).join(', ')}` : ''}`;
+      const open = run.data.open || [];
+
+      if (open.length > 0) {
+        // Asked, not approved: the story waits for an answer, and the reviewed commits are kept.
+        const heads = {};
+        for (const wt of run.worktrees) heads[wt.key] = gh.git(['rev-parse', 'HEAD'], wt.wtPath);
+        fs.mkdirSync(path.dirname(waitingRecordPath(config, card)), { recursive: true });
+        fs.writeFileSync(waitingRecordPath(config, card), JSON.stringify({ heads, votes: run.data.votes || [], at: new Date().toISOString() }, null, 2));
+
+        await trello.addLabelToCard(card.id, route.route, 'orange');
+        await trello.addLabelToCard(card.id, WAITING_LABEL, 'orange');
+        await trello.addComment(card.id, [
+          `${VERIFY_MARKER} (#${card.idShort})**`,
+          '',
+          `**Done:** ${reviewLine}`,
+          '',
+          '**Open:** what the review cannot decide:',
+          ...open.map(questionLine),
+          '',
+          `${HOW_TO_ANSWER} Nobody approves the pull request: with the questions answered it is merged; an answer that changes code brings the check and the review again.`,
+          '',
+          `**Details:** ${details}; the questions are in \`questions.md\`.`,
+          ...extra.flatMap((line) => ['', line]),
+        ].join('\n'));
+        if (telegram && telegram.isConfigured()) {
+          await telegram.notifyHumanGate({
+            card,
+            stage: 'verify',
+            project: proj.name,
+            title: `The review has open questions: ${card.name}`,
+            body: `PR(s):\n${prUrls.length ? prUrls.join('\n') : branchName}\n${open.map(questionLine).join('\n')}`,
+            hint: `Anyone in the team: reply to this message (or send "#${card.idShort} <your answer>"): go on, or what to change.`,
+          }).catch(() => {});
+        }
+        return { status: 'waiting', route: route.route, branchName, questions: open.map((q) => q.id) };
+      }
+
+      // Nothing open: merged by the runner at the reviewed commit, on a machine with autoMerge on.
+      let mergeLine = 'the pull request is left for a person in the team to merge (`autoMerge` is off).';
+      let merged = false;
+      if (proj.autoMerge) {
+        const failures = [];
+        for (const wt of run.worktrees) {
+          if (countCommitsAhead(gh, wt.wtPath, wt.baseBranch) === 0) continue;
+          try {
+            gh.mergePrAtCommit(wt.wtPath, branchName, gh.git(['rev-parse', 'HEAD'], wt.wtPath));
+          } catch (err) {
+            failures.push(`${wt.key}: ${String(err.message || err).split(/\r?\n/)[0]}`);
+          }
+        }
+        merged = failures.length === 0;
+        mergeLine = merged
+          ? 'merged at the reviewed commit; nobody approves a pull request.'
+          : `the merge did not go through (${failures.join('; ')}); the pull request is left for a person in the team to merge.`;
+      }
+      fs.rmSync(waitingRecordPath(config, card), { force: true });
+
+      if (hasLabel(card, WAITING_LABEL)) await trello.removeLabelFromCard(card.id, WAITING_LABEL);
+      await trello.addLabelToCard(card.id, 'ai-verified', 'green');
+      await trello.addLabelToCard(card.id, route.route, route.route === 'route:agent' ? 'sky' : 'orange');
+      await trello.moveCardToList(card.id, config.trello.lists.verified);
+      await trello.addComment(card.id, stageReport({
+        heading: `**AI Agent — Ready to Test (#${card.idShort})**`,
+        done: `${reviewLine} Route: \`${route.route}\`${route.route === 'route:agent' ? ' (every vote merge, every rail held)' : ' (the team answered what the review asked)'}.`,
+        open: `nothing; ${mergeLine}`,
+        details,
+        extra,
+      }));
 
       if (telegram && telegram.isConfigured()) {
         await telegram.notifyHumanGate({
@@ -456,7 +636,7 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
           project: proj.name,
           title: `Ready to Test: ${card.name}`,
           body: `PR(s):\n${prUrls.length ? prUrls.join('\n') : branchName}\nRoute: ${route.route}\nEvidence uploaded: ${uploadedFiles.join(', ') || 'none'}`,
-          hint: 'Review the PR(s) and test evidence on Trello, then merge when ready.',
+          hint: merged ? 'Merged. Nothing to do.' : 'Nothing is open. A person in the team merges the PR(s).',
         }).catch(() => {});
 
         if (typeof telegram.sendPhoto === 'function') {
@@ -466,9 +646,9 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
         }
       }
 
-      return { status: 'verified', route: route.route, branchName };
+      return { status: 'verified', route: route.route, branchName, merged };
     },
   });
 }
 
-module.exports = { runVerifyStage, uploadVerifyEvidence };
+module.exports = { runVerifyStage, uploadVerifyEvidence, WAITING_LABEL };

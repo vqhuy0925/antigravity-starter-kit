@@ -10,6 +10,7 @@ const { GitHubClient } = require('./lib/github');
 const { GeminiRunner, resolveSpawnTarget } = require('./lib/gemini');
 const { TelegramClient } = require('./lib/telegram');
 const { runDefineStage } = require('./stages/define');
+const { loadTeam } = require('./lib/team');
 const { runDesignStage } = require('./stages/design');
 const { runBuildStage } = require('./stages/build');
 const { runVerifyStage } = require('./stages/verify');
@@ -335,7 +336,8 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
       list: lists.planned,
       fn: runBuildStage,
       stage: 'build',
-      filter: (c) => hasLabel(c, 'plan:approved') && !hasLabel(c, 'ai-built') && (!sharedDoing || hasLabel(c, 'ai-planned')),
+      // A plan that asked: Build looks for the team's answer itself, no label lets it go on.
+      filter: (c) => hasLabel(c, 'ai-planned') && !hasLabel(c, 'ai-built'),
     },
     {
       list: lists.specified,
@@ -418,6 +420,19 @@ async function runDoctor(config, { runCmd } = {}) {
   } else {
     console.log('ℹ️  telegram: disabled (set telegram.enabled=true + TELEGRAM_BOT_TOKEN + chatId to enable)');
   }
+
+  // Whose comment answers an open question. Nobody in the team: every question waits for ever.
+  let team = [];
+  let teamError = null;
+  try {
+    team = loadTeam(config);
+  } catch (err) {
+    teamError = err.message || String(err);
+  }
+  if (team.length === 0) allOk = false;
+  console.log(`${team.length > 0 ? '✅' : '❌'} team: ${team.length > 0
+    ? `${team.length} member(s) (${fs.existsSync(config.teamPath) ? config.teamPath : `${config.rolesPath}, the older roles file: move it to team.json`})`
+    : teamError || `nobody (${config.teamPath}): no question is answered and no release is started by a reply`}`);
 
   for (const [name, proj] of Object.entries(config.projects)) {
     if (proj.repos && Object.keys(proj.repos).length > 0) {

@@ -3,9 +3,10 @@
 const path = require('path');
 const { getCardProject, NO_OPEN_QUESTIONS_MARKER } = require('../lib/trello');
 const { getProjectConfig } = require('../lib/config');
-const { loadRoles, getProjectRoles } = require('../lib/policy');
 const { RunnerState } = require('../lib/claims');
 const { runStage } = require('../lib/stage-engine');
+const { countOpen } = require('../lib/questions');
+const { withHeading } = require('./ask');
 const {
   getStoryBranch,
   getStoryFolderName,
@@ -19,10 +20,10 @@ const {
  * Generates intent.md, questions.md, and .define/comment.md via Antigravity CLI (`agy`).
  * Supports both single-repo and multi-repo projects (e.g. acme-app with backend + ui).
  * The shared lifecycle (claim, worktrees, rails, repair, push, failure report) is `runStage`.
+ * The runner counts the open questions in `questions.md` itself: with none, Design starts without a reply.
  */
 async function runDefineStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false, state = null }) {
   const proj = getProjectConfig(config, getCardProject(card, config.defaultProject));
-  const roles = getProjectRoles(loadRoles(config.rolesPath), proj.name);
   const branchName = getStoryBranch(config, card);
   const storySlug = getStoryFolderName(card);
   const docsDir = getWorkspaceDocsDir(proj);
@@ -49,17 +50,19 @@ async function runDefineStage({ card, config, trello, gh, gemini, telegram = nul
           docsDir,
           storySlug,
           branchName,
-          roles,
           ...(reposContext ? { repos: reposContext } : {}),
         },
       }),
     }],
     nextOnFailure: 'Read the log, then remove the `ai-define-failed` label to run Define again.',
     onSuccess: async (run) => {
-      const commentText = readOptionalFile(path.join(run.worktreePath, '.define/comment.md')) ||
-        `**AI Agent — Define (#${card.idShort})**\n\nDrafted \`intent.md\` and \`questions.md\` on branch \`${branchName}\`.`;
+      const written = readOptionalFile(path.join(run.worktreePath, '.define/comment.md')) ||
+        `Drafted \`intent.md\` and \`questions.md\` on branch \`${branchName}\`.`;
+      // The heading is the marker Design counts the team's replies from.
+      const commentText = withHeading(written.replace(NO_OPEN_QUESTIONS_MARKER, ''), 'Define', card.idShort);
       const questionsText = readOptionalFile(path.join(run.worktreePath, docsDir, storySlug, 'questions.md')) || '';
-      const hasOpenQuestions = /^###\s+Q-\d+.*\bopen:/m.test(questionsText);
+      // Counted by the runner, fail closed: a heading that does not say `answered` is open.
+      const hasOpenQuestions = countOpen(questionsText) > 0;
       const finalComment = hasOpenQuestions ? commentText : `${commentText}\n\n${NO_OPEN_QUESTIONS_MARKER}`;
 
       await trello.addComment(card.id, finalComment);
@@ -74,9 +77,9 @@ async function runDefineStage({ card, config, trello, gh, gemini, telegram = nul
           card,
           stage: 'define',
           project: proj.name,
-          title: `Define needs answers: ${card.name}`,
+          title: `Define has open questions: ${card.name}`,
           body: commentText,
-          hint: `Reply to this message (or send "#${card.idShort} <your answers>") to continue to Design.`,
+          hint: `Anyone in the team: reply to this message (or send "#${card.idShort} <your answers>"). Design starts when they are answered.`,
         }).catch(() => {});
       }
 

@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Level 4 runner (`tools/sdlc-runner`): a stage stops only for an open question. Ported from the AI SDLC kit's harness changes of 2026-12-18.
+
+### Changed
+- **One team, no roles.** `team.json` (`{ "team": [...] }`, config key `teamPath`) lists the Trello usernames whose comments count. Anyone in it answers any question; a comment from anyone else starts nothing. `doctor` fails on an empty team.
+- **No approval labels.** `plan:approved` and `release:approved` are no longer read. A plan that escalates asks: the runner writes each escalation into `questions.md` as `[Build: <kind>]`, and a team comment answers it. The review team's reasons are asked the same way (`[Verify: <reason>]`, label `ai-verify-waiting`).
+- **Verify:** the review team (spec, security, scope, UX) votes on every story, not only on defect fixes, and whether or not `autoMerge` is on. An escalated plan and the kind of work are no longer rails; a comment from outside the team and a changed protected file are. With `autoMerge` on and nothing open the runner merges the pull request at the reviewed commit.
+- **Deploy:** the deploy agent judges whether the way back is safe (`.define/result.json`: `risk`, `rollbackSafe`, `reasons`). A release the runner can take back by itself goes out without asking (new project key `deployAutoRollback`, default off); any other is asked on the card and starts on a team comment whose first word is `release`.
+- **Define and Design:** the runner counts open questions itself, fail closed (a `Q-` heading that does not say `answered` is open). Design gets only the team's comments since the Define comment.
+- **Operate:** a `decision:*` label counts only after the diagnosis.
+- **Telegram:** a reply is a comment on the card; it adds no approval label. `/release <card>` writes the word `release`.
+- Stage comments are short: Done, Open, Details.
+
+### Added
+- **Spec check:** before a specification is published a separate read-only session checks it once (`skills/sdlc-design/CHECK.md`, config `designCheck`). The Design agent corrects what the documents settle; what only a person can decide is asked as `[Design: check]`.
+- **Answer run for Verify** (`skills/sdlc-verify/ANSWER.md`): records the team's answers and changes code only when an answer asks. Code unchanged: the story goes on at once; code changed: the check and the whole review run again.
+- **Knowledge index:** before each agent run the runner writes `.define/knowledge.md` from the documents repository: decisions in force (`docs/adr/`, template `tools/sdlc-runner/templates/adr.md`), each story's questions with their answers, the lessons. A decision in force binds.
+- `tools/sdlc-runner/templates/team.example.json`.
+
+### Migration
+- Create `team.json` beside your config. Until you do, an existing `roles.json` (`rolesPath`) is read and everyone it names is in the team.
+- A card waiting on `plan:approved` or `release:approved` is asked again as a question on its next poll; answer in a comment.
+- Every release is asked until you set `deployAutoRollback: true` and a `rollbackCommand` for the project.
+- Verify now spends four specialist runs on every story.
+
 ## [1.7.0] - 2026-11-20
 
 ### Changed

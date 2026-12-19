@@ -123,13 +123,15 @@ test('TrelloClient claims cards, uploads attachments, extracts project, and dete
   assert.strictEqual(att.id, 'att1');
   assert.ok(calls.some((c) => c.url.includes('/cards/c1/attachments') && c.body instanceof FormData));
 
-  assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\nQuestions...` }]), false);
-  assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\n${NO_OPEN_QUESTIONS_MARKER}` }]), true);
-  assert.strictEqual(isDesignReady([{ text: 'PO answer: option a' }]), true);
+  const team = ['devuser'];
+  assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\nQuestions...` }], team), false);
+  assert.strictEqual(isDesignReady([{ text: `${AI_COMMENT_PREFIX} Define**\n${NO_OPEN_QUESTIONS_MARKER}` }], team), true);
+  assert.strictEqual(isDesignReady([{ author: 'devuser', text: 'Answer: option a' }], team), true);
+  assert.strictEqual(isDesignReady([{ author: 'stranger', text: 'Answer: option a' }], team), false);
   assert.strictEqual(isDesignReady([
     { text: `${AI_COMMENT_PREFIX} Design failed**\nRails rejected...` },
-    { text: '**Human Reply (Telegram @devuser)**\n\nĐồng ý đề xuất AI' },
-  ]), true);
+    { author: 'devuser', text: '**Human Reply (Telegram @devuser)**\n\nĐồng ý đề xuất AI' },
+  ], team), true);
 });
 
 test('TrelloClient.addLabelToCard: a refused add of a label the card already has counts as done', async () => {
@@ -227,9 +229,10 @@ test('evaluateRouteDecision enforces specialist votes and hard rails', () => {
     { aspect: 'scope', verdict: 'merge', humanChecks: [] },
     { aspect: 'ux', verdict: 'merge', humanChecks: [] },
   ];
-  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120, isDefectFix: true }).route, 'route:agent');
-  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 450, maxLines: 300, isDefectFix: true }).route, 'route:human');
-  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120, isDefectFix: false }).route, 'route:human');
+  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120 }).route, 'route:agent');
+  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 450, maxLines: 300 }).route, 'route:human');
+  // Any kind of work, and a plan that escalated and was answered, merge on the votes and the rails alone.
+  assert.strictEqual(evaluateRouteDecision({ votes, diffLines: 120, isDefectFix: false, escalatedPlan: true }).route, 'route:agent');
 });
 
 test('parseGeminiStreamOutput and prepareStageWorkspace handle agy/gemini stream-json and .define files', () => {
@@ -268,7 +271,7 @@ test('TelegramClient sends HITL prompts and routes group replies back to Trello 
             { update_id: 10, message: { message_id: 600, chat: { id: -1001 }, from: { id: 9999, username: 'stranger' }, text: 'approve', reply_to_message: { message_id: 501 } } },
             // Authorized reply to Define question -> Trello comment
             { update_id: 11, message: { message_id: 601, chat: { id: -1001 }, from: { id: 42, username: 'devuser' }, text: 'Use option A for CSV export', reply_to_message: { message_id: 501 } } },
-            // Authorized reply to Plan escalation -> adds plan:approved
+            // Authorized reply to the plan's questions -> a comment, no approval label
             { update_id: 12, message: { message_id: 602, chat: { id: -1001 }, from: { id: 42, username: 'devuser' }, text: 'approve', reply_to_message: { message_id: 502 } } },
           ],
         }),
@@ -310,7 +313,9 @@ test('TelegramClient sends HITL prompts and routes group replies back to Trello 
   assert.strictEqual(actions.length, 2);
   assert.strictEqual(comments.length, 2);
   assert.match(comments[0].text, /Use option A for CSV export/);
-  assert.deepStrictEqual(labels, [{ id: 'card2', label: 'plan:approved' }]);
+  assert.strictEqual(comments[1].id, 'card2');
+  assert.match(comments[1].text, /approve/);
+  assert.deepStrictEqual(labels, [], 'no reply approves a plan');
   assert.strictEqual(tg.loadState().lastUpdateId, 12);
 
   assert.deepStrictEqual(parseTelegramReplyText('/fix #99'), { cardShort: 99, action: 'fix', text: 'fix' });
@@ -378,6 +383,11 @@ test('runDeployStage auto-rolls back and creates Incident card when staging heal
     moveCardToList: async () => {},
   };
 
+  // A release the runner can take back by itself: a safe way back, and an earlier release to go back to.
+  fs.mkdirSync(path.join(dir, 'releases', 'acme-app', 'cards'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'releases', 'acme-app', 'cards', 'c1-judgement.json'), JSON.stringify({ risk: 'low', rollbackSafe: true, reasons: [] }));
+  fs.writeFileSync(path.join(dir, 'releases', 'acme-app', 'current.json'), '{}');
+
   const config = {
     defaultProject: 'acme-app',
     releaseRoot: path.join(dir, 'releases'),
@@ -389,6 +399,7 @@ test('runDeployStage auto-rolls back and creates Incident card when staging heal
         baseBranch: 'main',
         deployCommand: 'node -e "process.exit(0)"',
         rollbackCommand: 'node -e "process.exit(0)"',
+        deployAutoRollback: true,
         healthChecks: [{ url: 'http://localhost:9999/health' }],
         logChecks: [],
       },
@@ -398,7 +409,7 @@ test('runDeployStage auto-rolls back and creates Incident card when staging heal
   // No real deploy command, git or network: the clone sync, the commands and the wait are faked.
   const commands = [];
   const res = await runDeployStage({
-    card: { id: 'c1', idShort: 42, name: 'Add appointment reminder', labels: [{ name: 'release-ready' }, { name: 'release:approved' }] },
+    card: { id: 'c1', idShort: 42, name: 'Add appointment reminder', labels: [{ name: 'release-ready' }] },
     config,
     trello: mockTrello,
     gh: { getPullRequestState: () => null, git: () => '' },

@@ -10,6 +10,9 @@ const { runStage } = require('../lib/stage-engine');
 const { getBaseResult } = require('../lib/base-check');
 const { StageFailure, tailOutput } = require('../lib/failure');
 const { reportBaseRed } = require('../lib/base-defect');
+const { teamOrNobody, replyNotes, hasReply, hasMarker } = require('../lib/team');
+const { QUESTION_MARKERS, openQuestions, readQuestions, newItems, addStageQuestions, questionLine } = require('../lib/questions');
+const { questionsFile, commitQuestions, stageReport, HOW_TO_ANSWER } = require('./ask');
 const {
   getStoryBranch,
   getStoryFolderName,
@@ -19,6 +22,8 @@ const {
   getReposContext,
   countCommitsAhead,
 } = require('./common');
+
+const PLAN_MARKER = QUESTION_MARKERS.Build;
 
 /** Extract listed files from `## Files` section of plan.md. */
 function extractPlanFiles(planMarkdown) {
@@ -76,10 +81,21 @@ function needsCheck(gh, proj, worktrees, wt) {
 }
 
 /**
- * Build stage: Specified/Planned -> plan (if no tasks.md) -> escalation -> base results -> build -> check -> Built.
+ * Build stage: Specified/Planned -> plan (if no tasks.md) -> open questions -> base results -> build -> check -> Built.
+ * A plan that escalates asks: each escalation is an open question of the Build stage in `questions.md`
+ * (`[Build: <kind>]`), and the answer of a person in the team, recorded there, is the agreement. A plan
+ * that escalates nothing goes on by itself.
  * The shared lifecycle (claim, worktrees, rails, checkpoints, repair rounds, push, failure report) is `runStage`.
  */
 async function runBuildStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false, state = null, runCmd = null }) {
+  // A plan that waits takes no worktree and no agent until a person in the team replied to its questions.
+  if (hasLabel(card, 'ai-planned')) {
+    const comments = await trello.getCardComments(card.id);
+    if (hasMarker(comments, PLAN_MARKER) && !hasReply(comments, PLAN_MARKER, teamOrNobody(config))) {
+      return { status: 'waiting', reason: 'waiting for an answer from the team on the open questions of the plan' };
+    }
+  }
+
   const proj = getProjectConfig(config, getCardProject(card, config.defaultProject));
   const branchName = getStoryBranch(config, card);
   const storySlug = getStoryFolderName(card);
@@ -100,37 +116,87 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
     },
   });
 
-  const escalationStep = async (run) => {
+  const planEscalations = (run) => {
     const planMd = readOptionalFile(storyFile(run, 'plan.md')) || '';
-    const escalation = evaluatePlanEscalation({
+    return evaluatePlanEscalation({
       files: extractPlanFiles(planMd),
       planMarkdown: planMd,
       policy: loadPlanPolicy(config.planPolicyPath),
       projectName: proj.name,
-    });
-    if (!escalation.escalates || hasLabel(card, 'plan:approved')) return null;
-    if (!dryRun) {
-      const reasonList = escalation.reasons.map((r) => `- ${r}`).join('\n');
-      await trello.addLabelToCard(card.id, 'ai-planned', 'orange');
-      if (config.trello.lists.planned !== config.trello.lists.specified) {
-        await trello.moveCardToList(card.id, config.trello.lists.planned);
-      }
-      await trello.addComment(
-        card.id,
-        `**AI Agent — Plan Escalated (#${card.idShort})**\n\nReasons:\n${reasonList}\n\nAdd label \`plan:approved\` (or reply \`approve\` on Telegram) to proceed with Build.`
-      );
-      if (telegram && telegram.isConfigured()) {
-        await telegram.notifyHumanGate({
-          card,
-          stage: 'plan',
-          project: proj.name,
-          title: `Plan needs approval: ${card.name}`,
-          body: `Branch: ${branchName}\nEscalation reasons:\n${reasonList}`,
-          hint: `Reply "approve" to this message (or send "/approve ${card.idShort}") to start Build.`,
-        }).catch(() => {});
-      }
+    }).reasons;
+  };
+
+  /** The plan waits: the question comment (its heading is what a reply is counted from) and `ai-planned`. */
+  const askTheTeam = async (run, open, reasons, agentNote = '') => {
+    const lines = [
+      `${PLAN_MARKER} (#${card.idShort})** (a plan goes ahead by itself unless it touches one of these)`,
+      '',
+      ...open.map(questionLine),
+      '',
+      `Read \`plan.md\`, \`tasks.md\` and the acceptance tests on \`${branchName}\`; the questions are in \`questions.md\`. ${HOW_TO_ANSWER} The build starts when they are answered.`,
+    ];
+    if (agentNote.trim()) lines.push('', '---', '', agentNote.trim());
+    const body = lines.join('\n');
+    await trello.addLabelToCard(card.id, 'ai-planned', 'orange');
+    if (config.trello.lists.planned !== config.trello.lists.specified) {
+      await trello.moveCardToList(card.id, config.trello.lists.planned);
     }
-    return { stop: { status: 'planned', escalated: true, reasons: escalation.reasons } };
+    await trello.addComment(card.id, body);
+    if (telegram && telegram.isConfigured()) {
+      await telegram.notifyHumanGate({
+        card,
+        stage: 'plan',
+        project: proj.name,
+        title: `The plan has open questions: ${card.name}`,
+        body: `Branch: ${branchName}\n${open.map(questionLine).join('\n')}`,
+        hint: `Anyone in the team: reply to this message (or send "#${card.idShort} <your answer>"): go on, or what to change.`,
+      }).catch(() => {});
+    }
+    return { stop: { status: 'planned', escalated: true, reasons, questions: open.map((q) => q.id) } };
+  };
+
+  /**
+   * Each escalation of the plan that `questions.md` does not ask yet becomes a question of the Build
+   * stage, written and committed by the runner. Nothing open: the build goes on by itself. Open, and a
+   * person in the team answered after the question comment: the plan agent runs again with those
+   * comments. Open and no answer: the plan waits. No label lets a plan go on, only an answer.
+   */
+  const questionStep = async (run) => {
+    const reasons = planEscalations(run);
+    const qPath = questionsFile(run, proj, storySlug);
+    if (dryRun) {
+      const pending = newItems(readQuestions(qPath), reasons);
+      const open = openQuestions(readQuestions(qPath), 'Build');
+      if (pending.length === 0 && open.length === 0) return null;
+      return { stop: { status: 'planned', escalated: true, reasons, questions: open.map((q) => q.id) } };
+    }
+    const asked = addStageQuestions(qPath, 'Build', reasons, { create: true });
+    if (asked.length > 0) {
+      commitQuestions(run, { proj, storySlug, stage: 'build-plan', message: `docs(${proj.name}): the plan asks ${asked.join(', ')} for #${card.idShort}` });
+    }
+    const open = openQuestions(readQuestions(qPath), 'Build');
+    if (open.length === 0) return null;
+    // A question asked just now has no answer yet, whatever was said before it.
+    const replies = asked.length > 0 ? [] : replyNotes(await trello.getCardComments(card.id), PLAN_MARKER, teamOrNobody(config));
+    if (replies.length > 0) {
+      run.data.answerNotes = replies;
+      return null;
+    }
+    return askTheTeam(run, open, reasons);
+  };
+
+  /** After the answer run: what it still leaves open, or a new escalation of the changed plan, is asked. */
+  const answeredStep = async (run) => {
+    if (!run.data.answerNotes) return null;
+    const reasons = planEscalations(run);
+    const qPath = questionsFile(run, proj, storySlug);
+    const asked = addStageQuestions(qPath, 'Build', reasons, { create: true });
+    if (asked.length > 0) {
+      commitQuestions(run, { proj, storySlug, stage: 'build-plan', message: `docs(${proj.name}): the plan asks ${asked.join(', ')} for #${card.idShort}` });
+    }
+    const open = openQuestions(readQuestions(qPath), 'Build');
+    if (open.length === 0) return null;
+    return askTheTeam(run, open, reasons, readOptionalFile(path.join(run.worktreePath, '.define/comment.md')) || '');
   };
 
   // Design 3.4: the base results before the build agent, for the repositories the plan names.
@@ -206,7 +272,21 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
         commitMessage: `docs(${proj.name}): plan and failing tests for #${card.idShort}`,
         files: agentFiles,
       },
-      { type: 'runner', name: 'escalation', run: escalationStep },
+      { type: 'runner', name: 'plan-questions', run: questionStep },
+      {
+        // The team answered: the plan agent records the answers and changes what they change.
+        type: 'agent',
+        name: 'plan-answer',
+        stage: 'build-plan',
+        skill: 'sdlc-build-plan',
+        skipIf: (run) => !run.data.answerNotes,
+        commitMessage: `docs(${proj.name}): answers recorded for the plan of #${card.idShort}`,
+        files: (run) => {
+          const base = agentFiles();
+          return { 'notes.json': run.data.answerNotes, 'context.json': { ...base['context.json'], answer: true } };
+        },
+      },
+      { type: 'runner', name: 'plan-answered', run: answeredStep },
       { type: 'runner', name: 'base-results', run: baseResultsStep },
       {
         type: 'agent',
@@ -254,11 +334,14 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
         await trello.moveCardToList(card.id, config.trello.lists.built);
       }
       // Design 3.6: protected files the build step changed are allowed, and named here.
-      const protectedLine = run.protectedChanged.length ? `\nProtected files changed: ${run.protectedChanged.join(', ')}` : '';
-      await trello.addComment(
-        card.id,
-        `**AI Agent — Build Done (#${card.idShort})**\n\nBranch: \`${branchName}\`\nRepos updated: ${updatedRepos.map((r) => `\`${r}\``).join(', ') || 'none'}\nChecks passed: ${checkedSummary}\nTest evidence uploaded as \`evidence-tests-${card.idShort}.txt\`.${protectedLine}`
-      );
+      const protectedLine = run.protectedChanged.length ? `Protected files changed: ${run.protectedChanged.join(', ')}` : '';
+      await trello.addComment(card.id, stageReport({
+        heading: `**AI Agent — Build Done (#${card.idShort})**`,
+        done: `the plan is built on \`${branchName}\` (repos updated: ${updatedRepos.map((r) => `\`${r}\``).join(', ') || 'none'}). Checks passed: ${checkedSummary}.`,
+        open: 'nothing. Verify follows without waiting.',
+        details: `\`plan.md\`, \`tasks.md\` and \`notes.md\` on the branch; the test output is attached as \`evidence-tests-${card.idShort}.txt\`.`,
+        extra: [protectedLine],
+      }));
       return { status: 'built', branchName };
     },
   });

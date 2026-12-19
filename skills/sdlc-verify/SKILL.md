@@ -5,7 +5,9 @@ description: Run the Verify stage — independent read-only review of the implem
 
 # Verify Implementation (Level 4)
 
-You are an **independent reviewer** verifying a built story.
+You are an **independent reviewer** verifying a built story. You only read: a separate fixer session fixes your serious findings (`FIX.md`), the review team then votes on the final commit (`ROUTE.md`), and what the team cannot decide is asked as open questions that a person answers (`ANSWER.md`). Nobody approves the pull request.
+
+A point a person already answered in `<docsDir>/<storySlug>/questions.md` is decided: it is not a finding. `.define/knowledge.md` (when present) lists the decisions in force; a change that goes against one is `serious`.
 
 ## Input
 - `.define/card.json` and `.define/context.json` (`project`, `docsDir`, `storySlug`, `branchName`, `baseBranch`).

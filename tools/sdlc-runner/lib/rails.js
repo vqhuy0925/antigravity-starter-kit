@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { findSecret } = require('../../../hooks/secret-scan');
+const { isDecisionRecordPath } = require('./knowledge');
 
 /**
  * Convert a simple wildcard pattern (`*` matches anything including `/`) into a RegExp.
@@ -36,20 +37,24 @@ function isTestFile(filePath) {
 /**
  * Check whether a modified path is permitted for a given SDLC stage.
  */
-function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', storySlug = '' } = {}) {
+function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', storySlug = '', adrDir = null } = {}) {
   const norm = filePath.replace(/\\/g, '/');
   if (norm === '.git' || norm.startsWith('.git/')) return false;
   if (norm.startsWith('.define/')) return true;
 
   const storyPrefix = storySlug ? `${docsDir}/${storySlug}/` : `${docsDir}/`;
+  // An answer that decides for the whole project is recorded as a decision record, outside the story folder.
+  const isDecision = Boolean(adrDir) && isDecisionRecordPath(norm, adrDir);
 
   switch (stage) {
     case 'define':
-    case 'design':
       return norm.startsWith(storyPrefix);
+    case 'design':
+      return norm.startsWith(storyPrefix) || isDecision;
     case 'build-plan':
       return (
         norm.startsWith(storyPrefix) ||
+        isDecision ||
         isTestFile(norm) ||
         matchesAny(norm, [
           'package.json',
@@ -65,10 +70,12 @@ function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', stor
       );
     case 'build':
     case 'fix':
+    case 'answer':
     case 'repair':
       return true;
     case 'review':
     case 'route':
+    case 'spec-check':
     case 'deploy':
     case 'operate':
       return false; // Read-only outside .define/
@@ -86,10 +93,10 @@ function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', stor
 /**
  * Scan changed files in worktree for scope violations and hardcoded secrets.
  */
-function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, storySlug }) {
+function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, storySlug, adrDir = null }) {
   const violations = [];
   for (const file of changedFiles) {
-    if (!isPathAllowedForStage(file, stage, { docsDir, storySlug })) {
+    if (!isPathAllowedForStage(file, stage, { docsDir, storySlug, adrDir })) {
       violations.push(`Out-of-scope file for stage '${stage}': ${file}`);
       continue;
     }

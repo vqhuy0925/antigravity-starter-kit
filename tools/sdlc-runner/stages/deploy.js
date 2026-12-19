@@ -8,6 +8,9 @@ const { RunnerState } = require('../lib/claims');
 const { runStage, reportFailure } = require('../lib/stage-engine');
 const { runPreflight } = require('../lib/preflight');
 const { StageFailure, tailOutput } = require('../lib/failure');
+const { teamOrNobody, isTeamNote, noteText, oldestFirst } = require('../lib/team');
+const { oneLine } = require('../lib/questions');
+const { stageReport } = require('./ask');
 const {
   getStoryBranch,
   getStoryFolderName,
@@ -15,6 +18,7 @@ const {
   getReposContext,
   getProjectRepos,
   readOptionalFile,
+  readOptionalJson,
   runShellCommand,
 } = require('./common');
 
@@ -67,6 +71,82 @@ function noteCardRelease(config, projectName, cardId, record) {
   } catch (_) {
     // The labels remain the second guard.
   }
+}
+
+/** What the deploy agent judged at the preparation, kept beside the card's release record (outside every worktree). */
+function getJudgementPath(config, projectName, cardId) {
+  return getCardReleasePath(config, projectName, cardId).replace(/\.json$/, '-judgement.json');
+}
+
+/** { risk, rollbackSafe, reasons } as the agent wrote it, or null when it cannot be read. */
+function readJudgement(config, projectName, cardId) {
+  if (!config.releaseRoot) return null;
+  try {
+    const j = JSON.parse(fs.readFileSync(getJudgementPath(config, projectName, cardId), 'utf8'));
+    if (!j || typeof j.rollbackSafe !== 'boolean') return null;
+    return {
+      risk: String(j.risk || 'unknown'),
+      rollbackSafe: j.rollbackSafe,
+      reasons: (Array.isArray(j.reasons) ? j.reasons : []).map((r) => oneLine(r, 200)).filter(Boolean),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+/** The question comment of the Deploy stage starts with this; the `release` reply is counted from it. */
+const RELEASE_QUESTION = '**AI Agent — Deploy: open question';
+/** After one of these the release is asked again: an answer given before a failed release is spent. */
+const RELEASE_STOPPED = ['**AI Agent — Staging Release Failed', '**AI Agent — Staging Release Unknown'];
+const RELEASE_WORD = /^\s*release\b(?!-)/i;
+
+/**
+ * Why the runner cannot take this release back by itself: each reason is what the Deploy stage asks.
+ * None: the release needs nobody; the runner releases, checks, and goes back by itself when the check fails.
+ */
+function getReleaseAsk({ judgement, proj, hasEarlierRelease }) {
+  const reasons = [];
+  if (!judgement) {
+    reasons.push('the deploy agent gave no readable judgement of the way back');
+  } else if (!judgement.rollbackSafe) {
+    reasons.push(`the way back is not safe${judgement.reasons.length ? `: ${judgement.reasons.join('; ')}` : ''}`);
+  }
+  if (!proj.deployAutoRollback) reasons.push('the automatic way back is off (`deployAutoRollback`)');
+  if (!proj.rollbackCommand) reasons.push('no `rollbackCommand` is configured, so nothing can take the release back');
+  if (!hasEarlierRelease) reasons.push('a first release: there is no earlier release to go back to');
+  return reasons;
+}
+
+/**
+ * The state of the Deploy question on a card: `asked`, whether the newest of (question, stopped release)
+ * comments is a question; `by`, the person in the team whose comment after it starts with the word
+ * `release`. A keyword, not an agent's reading of a comment; from nobody outside the team.
+ */
+function getReleaseGo(comments, team) {
+  const notes = oldestFirst(comments);
+  let asked = false;
+  let from = -1;
+  notes.forEach((c, i) => {
+    const text = String((c && c.text) || '');
+    const stopped = RELEASE_STOPPED.some((m) => text.startsWith(m)) ||
+      (/^\*\*AI Agent — Release failed \(#/.test(text) && !/^.*: environment\*\*/.test(text.split(/\r?\n/)[0]));
+    if (text.startsWith(RELEASE_QUESTION)) { asked = true; from = i; }
+    else if (stopped) { asked = false; from = i; }
+  });
+  if (!asked) return { asked: false, by: null };
+  const go = notes.slice(from + 1).find((c) => isTeamNote(c, team) && RELEASE_WORD.test(noteText(c)));
+  return { asked: true, by: go ? go.author : null };
+}
+
+function releaseQuestionComment(card, reasons) {
+  return [
+    `${RELEASE_QUESTION} (#${card.idShort})**`,
+    '',
+    'The runner cannot take this release back by itself:',
+    ...reasons.map((r) => `- ${r}`),
+    '',
+    'Anyone in the team: to release, reply with a comment whose first word is `release`. Any other reply leaves it waiting. No label is needed.',
+  ].join('\n');
 }
 
 /** The clone `deployCommand` and `rollbackCommand` run in: the `deployRepo` clone, or `repoPath`. */
@@ -193,22 +273,47 @@ async function prepareRelease({ card, config, trello, gh, gemini, telegram, dryR
       const skippedLine = skipped.length
         ? `\n\nNot merged with the base for these notes (conflict): ${skipped.join(', ')}`
         : '';
-      await trello.addLabelToCard(card.id, 'release-ready', 'sky');
-      await trello.addComment(
-        card.id,
-        `**AI Agent — Staging Release Ready (#${card.idShort})**\n\n${notes}${skippedLine}\n\nAdd label \`release:approved\` (or reply \`approve\` on Telegram) to deploy to staging.`
-      );
-      if (telegram && telegram.isConfigured()) {
-        await telegram.notifyHumanGate({
-          card,
-          stage: 'deploy',
-          project: proj.name,
-          title: `Staging release approval: ${card.name}`,
-          body: notes,
-          hint: `Reply "approve" to this message (or send "/approve ${card.idShort}") to deploy to staging.`,
-        }).catch(() => {});
+      // The agent's judgement of the way back is kept outside the worktree, for the release phase.
+      let judged = null;
+      try {
+        judged = readOptionalJson(path.join(run.worktreePath, '.define/result.json'));
+      } catch (_) {
+        // An unreadable judgement is a reason to ask.
       }
-      return { status: 'release-ready' };
+      if (config.releaseRoot) {
+        try {
+          const jPath = getJudgementPath(config, proj.name, card.id);
+          fs.mkdirSync(path.dirname(jPath), { recursive: true });
+          fs.writeFileSync(jPath, JSON.stringify(judged || {}, null, 2), 'utf8');
+        } catch (_) {
+          // Not kept: the release is asked.
+        }
+      }
+      const judgement = readJudgement(config, proj.name, card.id);
+      const ask = getReleaseAsk({ judgement, proj, hasEarlierRelease: fs.existsSync(getReleaseStatePath(config, proj.name)) });
+      await trello.addLabelToCard(card.id, 'release-ready', 'sky');
+      await trello.addComment(card.id, stageReport({
+        heading: `**AI Agent — Staging Release Ready (#${card.idShort})**`,
+        done: `the release is prepared${judgement ? `; risk ${judgement.risk}, the way back ${judgement.rollbackSafe ? 'safe' : 'not safe'}` : ''}.`,
+        open: ask.length === 0
+          ? 'nothing. Once the pull requests are merged the runner releases, checks, and goes back by itself if the check fails.'
+          : 'the release is asked in the next comment.',
+        extra: [notes + skippedLine],
+      }));
+      if (ask.length > 0) {
+        await trello.addComment(card.id, releaseQuestionComment(card, ask));
+        if (telegram && telegram.isConfigured()) {
+          await telegram.notifyHumanGate({
+            card,
+            stage: 'deploy',
+            project: proj.name,
+            title: `Release question: ${card.name}`,
+            body: `${notes}\n\nThe runner cannot take this release back by itself:\n${ask.map((r) => `- ${r}`).join('\n')}`,
+            hint: `Anyone in the team: reply "release" to this message (or send "#${card.idShort} release") to release to staging.`,
+          }).catch(() => {});
+        }
+      }
+      return { status: 'release-ready', ask };
     },
   });
 }
@@ -363,7 +468,7 @@ function logPathFor(config, card, name) {
 }
 
 /** Steps 1 to 6 of the release, with the claim held. Throws StageFailure for the failure report. */
-async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, dryRun, proj, exec, sleep, state }) {
+async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, dryRun, proj, exec, sleep, state, releasedBy = null }) {
   if (!proj.deployCommand) {
     throw new StageFailure({ failureClass: 'harness', cause: `No deployCommand configured for project '${proj.name}'` });
   }
@@ -430,11 +535,13 @@ async function releaseClaimed({ card, config, trello, gh, telegram, fetchImpl, d
       cardId: card.id,
       idShort: card.idShort,
       releasedAt,
+      // Who answered the Deploy question, or that nobody was asked.
+      by: releasedBy || 'runner (the way back safe and automatic)',
     });
     await trello.addLabelToCard(card.id, 'released', 'green');
     await trello.moveCardToList(card.id, config.trello.lists.staging);
     noteCardRelease(config, proj.name, card.id, { idShort: card.idShort, outcome: 'released', at: releasedAt, bookkept: true });
-    await trello.addComment(card.id, `**AI Agent — Deployed to Staging (#${card.idShort})**\n\nAll health checks passed.`);
+    await trello.addComment(card.id, `**AI Agent — Deployed to Staging (#${card.idShort})**\n\nAll health checks passed. ${releasedBy ? 'Released on the answer of a person in the team.' : 'Nobody was asked: the way back is safe and automatic.'}`);
   } catch (err) {
     const cardUpdateFailed = errorText(err);
     await reportCardUpdateFailure({
@@ -570,7 +677,8 @@ async function reportUnknownHealth({ card, labels, config, trello, state, telegr
 }
 
 /**
- * The release (spec 7), only with a person's `release:approved`: deploy preflight, every pull request
+ * The release (spec 7), by itself when the runner can take it back by itself, else on the `release`
+ * reply of a person in the team: deploy preflight, every pull request
  * merged, each clone fast-forwarded to its base, `deployCommand` in the `deployRepo` clone, health checks
  * that wait. A failed deploy or health check is rolled back; any other failure is reported as the engine does.
  */
@@ -620,7 +728,10 @@ async function releaseApproved(args) {
 /**
  * Deploy stage (Staging):
  * - Without `release-ready`: prepares release notes on the story branch with the base merged in, marks `release-ready`.
- * - With `release-ready` and `release:approved` (added by a person only): releases to staging, see `releaseApproved`.
+ * - With `release-ready`: a release the runner can take back by itself (the deploy agent judged the way
+ *   back safe, `deployAutoRollback` is on, a `rollbackCommand` exists, an earlier release runs) goes out
+ *   without asking anyone. Any other is asked on the card, with the reasons, and waits for a comment from a
+ *   person in the team whose first word is `release`. No label approves a release. See `releaseApproved`.
  */
 async function runDeployStage({
   card, config, trello, gh, gemini, telegram = null, fetchImpl = fetch, dryRun = false,
@@ -634,10 +745,6 @@ async function runDeployStage({
     return prepareRelease({ card, config, trello, gh, gemini, telegram, dryRun, state: runnerState, runCmd, proj });
   }
 
-  if (!labels.includes('release:approved')) {
-    return { status: 'waiting', reason: 'waiting for release:approved label' };
-  }
-
   let earlier;
   try {
     earlier = await finishEarlierRelease({ card, labels, config, trello, state: runnerState, telegram, proj, dryRun });
@@ -647,7 +754,25 @@ async function runDeployStage({
   }
   if (earlier) return earlier;
 
+  const ask = getReleaseAsk({
+    judgement: readJudgement(config, proj.name, card.id),
+    proj,
+    hasEarlierRelease: fs.existsSync(getReleaseStatePath(config, proj.name)),
+  });
+  let releasedBy = null;
+  if (ask.length > 0) {
+    const go = getReleaseGo(await trello.getCardComments(card.id), teamOrNobody(config));
+    if (!go.asked) {
+      // Not asked yet, or a release stopped since the last answer: asked (again), once.
+      if (!dryRun && !labels.includes('ai-release-failed')) await trello.addComment(card.id, releaseQuestionComment(card, ask));
+      return { status: 'waiting', reason: 'the release was asked on the card' };
+    }
+    if (!go.by) return { status: 'waiting', reason: 'waiting for a person in the team to reply `release`' };
+    releasedBy = go.by;
+  }
+
   return releaseApproved({
+    releasedBy,
     card, config, trello, gh, telegram, fetchImpl, dryRun, proj, sleep,
     state: runnerState,
     exec: runCmd || runShellCommand,
@@ -660,4 +785,8 @@ module.exports = {
   getDeployCwd,
   getReleaseStatePath,
   saveReleaseState,
+  getReleaseAsk,
+  getReleaseGo,
+  getJudgementPath,
+  RELEASE_QUESTION,
 };

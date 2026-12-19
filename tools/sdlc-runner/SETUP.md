@@ -1,6 +1,6 @@
 # Set Up the Level 4 Antigravity (`agy`) SDLC Runner
 
-A one-time setup (~15 minutes) to run the autonomous Level 4 SDLC loop on your machine using **Antigravity CLI (`agy`)**, **Trello** (stage board & human approvals), and **GitHub** (`gh` CLI for branches & PRs), targeting **`acme-app`** (`acme-backend` + `acme-ui`) or any other repository. For the runner overview, see [README.md](README.md).
+A one-time setup (~15 minutes) to run the autonomous Level 4 SDLC loop on your machine using **Antigravity CLI (`agy`)**, **Trello** (stage board, questions and answers), and **GitHub** (`gh` CLI for branches & PRs), targeting **`acme-app`** (`acme-backend` + `acme-ui`) or any other repository. For the runner overview, see [README.md](README.md).
 
 ## Prerequisites
 
@@ -92,7 +92,7 @@ Copy the starter templates into your runner home directory (keep config files wi
 ```powershell
 Copy-Item tools/sdlc-runner/templates/config.example.json "$runnerHome\sdlc-level4.config.json"
 Copy-Item tools/sdlc-runner/templates/plan-policy.example.json "$runnerHome\plan-policy.json"
-Copy-Item tools/sdlc-runner/templates/roles.example.json "$runnerHome\roles.json"
+Copy-Item tools/sdlc-runner/templates/team.example.json "$runnerHome\team.json"
 ```
 
 Edit `sdlc-level4.config.json` and update:
@@ -103,7 +103,11 @@ Edit `sdlc-level4.config.json` and update:
 | `cli` | `"agy"` (default) or `"gemini"` |
 | `model` / `stageModels` | Leave `null` / `{}` to use your default `agy` model, or set exact model names from `agy models` |
 | `buildAuthors` | Trello usernames allowed to trigger unattended Build |
-| `releaseAuthorizers` | Trello usernames allowed to approve `release:approved` |
+| `teamPath` | The team file (default `./team.json`): `{ "team": ["trello-username", ...] }`. Only a comment from someone in it answers an open question or starts a release that was asked. No file or an empty list: nobody answers, and every question waits. Without a team file an older `rolesPath` file is read and everyone it names is in the team |
+| `designCheck` | `true` (default): before a specification is published a separate read-only session checks it once and reports; the Design agent corrects what the documents settle, and what only a person can decide is asked (`[Design: check]`). `false` switches the check off |
+| `projects.<name>.adrDir` | Where the decision records are, in the documents repository (default `docs/adr`). Template: `templates/adr.md` |
+| `projects.<name>.autoMerge` | `true`: when the review team leaves nothing open the runner merges the pull request at the reviewed commit. `false` (default): the pull request is left for a person in the team to merge. The review team votes either way |
+| `projects.<name>.deployAutoRollback` | `true`: a release whose way back the deploy agent judged safe goes out without asking anyone, and is taken back by `rollbackCommand` when the check fails. `false` (default): every release is asked on the card |
 | `trello.boardId` | Your Trello Board ID from Step 2 |
 | `worktreeRoot`, `logDir`, `releaseRoot` | Paths inside `$runnerHome` (e.g. `./.sdlc-worktrees`, `./.sdlc-logs`, `./.sdlc-releases`) |
 | `projects.<name>.repoPath` | Path to each dedicated clone from Step 3 |
@@ -127,7 +131,7 @@ Edit `sdlc-level4.config.json` and update:
 
 The story's `checkCommand` and `e2eCommand` gates get these environment variables (`setupCommand` and the check of the base branch do not get them): `CI=1`, `SDLC_CARD` (the card number), `SDLC_STORY_SLUG` and `SDLC_EVIDENCE_DIR` (where the story's screenshots go). The deploy and rollback commands get `SDLC_CHANGED_REPOS`, and `{changedRepos}` in the command text is replaced by the same list: the repositories whose pull request for this story is merged.
 
-Update `roles.json` with your `PO`, `Dev`, `QE`, and `Govern` usernames, and review `plan-policy.json` (which escalates `*customer*`, `*medical*`, `*changeLog*`, `*jwt*`, and `quasar.config.ts` by default).
+Put the Trello usernames of your team in `team.json` (one flat list, no roles), and review `plan-policy.json` (which escalates `*customer*`, `*medical*`, `*changeLog*`, `*jwt*`, and `quasar.config.ts` by default).
 
 ---
 
@@ -180,21 +184,39 @@ At the start of each poll the runner first tidies up. It posts failure reports t
 
 ---
 
-## Human-in-the-Loop Labels on Trello
+## Where a person answers
+
+A stage stops only for an open question. The runner asks it in a comment on the card (and on Telegram when enabled); anyone in `team.json` answers. No label approves anything.
+
+| The comment starts with | What it asks | How to answer |
+|---|---|---|
+| `**AI Agent — Define` / `**AI Agent — Design` | what is built, what the code leaves open, what the spec check cannot settle | a comment on the card |
+| `**AI Agent — Build: open questions` | each escalation of the plan (the card gets `ai-planned`) | a comment: go on, or what to change |
+| `**AI Agent — Verify: open questions` | what the review team cannot decide (the card gets `ai-verify-waiting`) | a comment: go on, or what to change. Code unchanged: the story goes on at once. Code changed: the check and the whole review run again |
+| `**AI Agent — Deploy: open question` | a release the runner cannot take back by itself, with the reasons | a comment whose first word is `release`. Any other reply leaves it waiting |
+| `**AI Agent — Diagnosis` | what to do with a defect or incident | a label (below) |
+
+The answers are copied into the story's `questions.md` with their source. To change a specification that is already written: comment what is wrong and remove `ai-specified`.
+
+On Telegram, a reply to the runner's message (or `#<card> <text>`) is posted on the card as a comment. `/release <card>` writes the comment `release`. Replies arrive on the card under the Trello account whose token the runner uses, so they count when that account is in `team.json`: treat membership of the Telegram group as membership of the team.
+
+## Labels on Trello
 
 | Label | Who adds it | Effect |
 |---|---|---|
 | `project:acme-backend` / `project:acme-ui` | Author / Runner | Associates the card with the target repository config |
-| `plan:approved` | Issue author / Dev | Unblocks an escalated plan in `Planned` to proceed to Build |
-| `release:approved` | `ReleaseAuthorizers` | Triggers staging deploy + health checks for a `release-ready` card |
-| `decision:fix` | PO | Sends a diagnosed `Operate` card back to `Idea` to be fixed |
-| `decision:schedule` / `decision:dismiss` | PO | Closes the `Operate` finding and triggers `Learn` |
+| `decision:fix` | A person in the team, after the diagnosis | Sends a diagnosed `Operate` card back to `Idea` to be fixed. A decision label added before the diagnosis is removed with a comment |
+| `decision:schedule` / `decision:dismiss` | A person in the team, after the diagnosis | Closes the `Operate` finding and triggers `Learn` |
+| `ai-planned` | Runner | The plan asked the team; Build goes on when the questions are answered |
+| `ai-verify-waiting` | Runner | The review asked the team; removed when the questions are answered |
+| `route:agent` / `route:human` | Runner | How the story got through review: nobody was asked, or the team answered. Count them weekly |
+| `plan:approved`, `release:approved` | nobody | No longer read. Remove them from the board when you like |
 | `ai-blocked:env` | Runner | The machine does not meet a requirement. Clears by itself when the runner finds the cause fixed (see Troubleshooting) |
 | `ai-blocked:base-red` | Runner | The base branch fails the same command as the story. Clears by itself when the base is green again |
 | `ai-<stage>-failed` | Runner | The stage failed after its repair rounds. A person reads the comment and removes the label to run the stage again |
 | `defect` + `base-red` | Runner | One card in the backlog list for a red base branch (see Troubleshooting). A person may add `base-red` to a card that repairs the base; that card is not blocked by the red base |
 
-`buildAuthors` and `releaseAuthorizers` are not enforced. The runner posts to Trello with a person's own token, so it cannot tell a person's label from its own. Treat the board's permissions as the control.
+The author of a comment is checked against `team.json`. The author of a label is not: the runner posts to Trello with a person's own token, so it cannot tell a person's label from its own; for the `decision:*` labels treat the board's permissions as the control. `buildAuthors` and `releaseAuthorizers` are not enforced.
 
 ---
 
@@ -208,6 +230,9 @@ All under `logDir` unless noted.
 | `base-checks/` | Results of the base-branch check, one file per repository, commit and command | Safe. The runner measures the base again |
 | `cards/<card>.jsonl` | One line per step, gate, repair round and outcome for the card. Learn reads it | Safe. Learn then has only the comments |
 | `runner-state.json` | Which card a runner is working on, which cards are blocked and why, failure reports not yet posted | Safe while no runner is running. Blocked cards are then checked with every preflight set; a report not yet posted is lost |
+| `verdicts/<card>-waiting.json` | The commits the review team voted on while a story waits for an answer | The next answer brings the check and the whole review again |
+| `checks/<card>-<time>.json` | The reports of the spec check | Safe |
+| `<releaseRoot>/<project>/cards/<card>-judgement.json` | The deploy agent's judgement of the way back | The release is asked on the card |
 | `<releaseRoot>/<project>/cards/<card>.json` | What the release did for the card: deployed, released, rolled back, or rollback failed | Do not delete. It is what stops a card from being deployed or rolled back twice |
 
 ---
@@ -218,7 +243,7 @@ All under `logDir` unless noted.
 - **`invalid model selection` from `agy`**: Remove explicit model overrides (`"model": null`, `"stageModels": {}`) or pick exact names listed by `agy models`.
 - **`ai-<stage>-failed` label on a card**: Read the comment (it names the class, the cause and what to do next) and the log it points to, fix the cause, remove the `ai-<stage>-failed` label from the card, and the next poll retries it.
 - **`Rails rejected ... output`**: The agent modified a file outside the stage's allowed boundary or wrote a secret-like string. The runner first asks the agent to repair it; if the rounds run out, inspect the card comment and the log before retrying.
-- **Staging rollback triggered**: An `Incident` card is automatically created in the backlog list with the failing health-check URLs and rollback output. The card gets `release-failed` and `ai-release-failed`. To release again, fix the cause, then remove `ai-release-failed` (with `release:approved` still on the card). Until then the release record stops a second deploy or rollback.
+- **Staging rollback triggered**: An `Incident` card is automatically created in the backlog list with the failing health-check URLs and rollback output. The card gets `release-failed` and `ai-release-failed`. To release again, fix the cause, then remove `ai-release-failed`; a release that was asked is asked again and needs a new `release` reply. Until then the release record stops a second deploy or rollback.
 
 Every failure comment starts with a class. What to do for each:
 
@@ -229,6 +254,6 @@ Every failure comment starts with a class. What to do for each:
 - **`agent`** (label `ai-<stage>-failed`): The agent CLI exited with an error or timed out, twice. Run `agy --version`, check your login and quota, then remove the label.
 - **`harness`** (label `ai-<stage>-failed`): The runner itself failed: Trello, GitHub or git. Work that was already pushed is kept. Read the comment, fix the access or network problem, remove the label. If Trello was not reachable, the runner keeps the report and posts it at the next poll; the stage is not run again before that.
 
-Release. A release deploys only the repositories whose pull request for the story is merged. While a pull request is still open the release waits. The release clones must have no local changes and no commits that are not on `origin/<base>`. If `deployCommand` ran and the runner stopped before the health result was written, the next poll sets `ai-release-failed`, comments once ("deployed, health result unknown: check staging") and sends a Telegram notice; it never deploys or rolls back by itself from there. Check staging: healthy, set `released` and move the card to the staging list; not healthy, roll back by hand. To run the release again, remove `ai-release-failed` (with `release:approved` still on the card).
+Release. A release deploys only the repositories whose pull request for the story is merged. While a pull request is still open the release waits. The release clones must have no local changes and no commits that are not on `origin/<base>`. If `deployCommand` ran and the runner stopped before the health result was written, the next poll sets `ai-release-failed`, comments once ("deployed, health result unknown: check staging") and sends a Telegram notice; it never deploys or rolls back by itself from there. Check staging: healthy, set `released` and move the card to the staging list; not healthy, roll back by hand. To run the release again, remove `ai-release-failed`; a release that was asked is asked again.
 
 Learn pushes a branch only when it proposes a change to the harness. A lesson without a change is only a comment on the card.

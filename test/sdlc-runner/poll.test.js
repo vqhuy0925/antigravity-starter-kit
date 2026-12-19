@@ -411,9 +411,10 @@ test('createDeps gives the stages one runner state under logDir', () => {
 });
 
 test('poll: the queue works from the cards as they are after the pre-pass', async () => {
-  const c1 = card('c1', 1, ['release-ready', 'release:approved']);
+  const c1 = card('c1', 1, []);
   const t = makePoll({ cards: { Verified: [c1] }, project: { deployCommand: 'deploy' } });
-  // A person removes the approval while the pre-pass runs: the second fetch sees it gone.
+  // The release is prepared while the pre-pass runs: the second fetch sees the label. Without a
+  // judgement of the way back the release is asked, and waits.
   t.beforeFetch = (name, n) => {
     if (name === 'Verified' && n === 2) t.cards.Verified[0].labels = [{ name: 'release-ready' }];
   };

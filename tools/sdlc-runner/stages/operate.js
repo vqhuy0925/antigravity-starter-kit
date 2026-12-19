@@ -95,9 +95,13 @@ async function runOperateProbes({
   return { ok: failures.length === 0, failures };
 }
 
+const DECISION_LABELS = ['decision:fix', 'decision:schedule', 'decision:dismiss'];
+
 /**
  * Operate stage: diagnoses `defect` or `incident` cards on baseBranch without modifying code.
- * Respects human decisions: `decision:fix` (moves to To Do/Idea for Define->Doing->Ready to Test), `decision:schedule`, `decision:dismiss`.
+ * A person in the team decides with a label: `decision:fix` (moves to To Do/Idea for Define->Doing->Ready to Test),
+ * `decision:schedule` or `decision:dismiss`. A decision counts only after the diagnosis: a label added before
+ * it is taken off again, with a comment.
  * The diagnosis runs on the shared lifecycle (`runStage`) as a read-only agent step: what it changes is restored.
  */
 async function runOperateStage({ card, config, trello, gh, gemini, telegram = null, dryRun = false, state = null, runCmd = null }) {
@@ -109,8 +113,17 @@ async function runOperateStage({ card, config, trello, gh, gemini, telegram = nu
   const projectName = getCardProject(card, config.defaultProject);
   const proj = getProjectConfig(config, projectName);
 
-  // Handle recorded human decision
-  if (labels.includes('decision:fix')) {
+  // A decision is a decision on the diagnosis: before it there is nothing to decide on.
+  const decisions = DECISION_LABELS.filter((l) => labels.includes(l));
+  if (decisions.length > 0 && !labels.includes('ai-diagnosed')) {
+    if (!dryRun) {
+      for (const l of decisions) await trello.removeLabelFromCard(card.id, l);
+      await trello.addComment(
+        card.id,
+        `**AI Agent — Operate (#${card.idShort})**\n\nThe label ${decisions.map((l) => `\`${l}\``).join(', ')} was added before the diagnosis, so it does not count and was removed. The diagnosis follows; decide on it then.`
+      );
+    }
+  } else if (labels.includes('decision:fix')) {
     if (!dryRun) {
       await trello.addLabelToCard(card.id, 'ai-decision-recorded', 'green');
       await trello.addLabelToCard(card.id, 'idea', 'blue');
@@ -118,7 +131,7 @@ async function runOperateStage({ card, config, trello, gh, gemini, telegram = nu
     }
     return { status: 'routed-to-idea' };
   }
-  if (labels.includes('decision:schedule') || labels.includes('decision:dismiss')) {
+  if (labels.includes('ai-diagnosed') && (labels.includes('decision:schedule') || labels.includes('decision:dismiss'))) {
     if (!dryRun) {
       await trello.addLabelToCard(card.id, 'ai-decision-recorded', 'green');
       await trello.moveCardToList(card.id, config.trello.lists.done);
@@ -127,7 +140,7 @@ async function runOperateStage({ card, config, trello, gh, gemini, telegram = nu
   }
 
   if (labels.includes('ai-diagnosed')) {
-    return { status: 'waiting', reason: 'waiting for decision:fix | decision:schedule | decision:dismiss' };
+    return { status: 'waiting', reason: 'waiting for a person in the team: decision:fix | decision:schedule | decision:dismiss' };
   }
 
   const reposContext = getReposContext(proj);
@@ -177,7 +190,7 @@ async function runOperateStage({ card, config, trello, gh, gemini, telegram = nu
     nextOnFailure: 'Read the log, then remove the `ai-operate-failed` label to diagnose again.',
     onSuccess: async (run) => {
       const diagnosis = readOptionalFile(path.join(run.worktreePath, '.define/comment.md')) ||
-        `**AI Agent — Diagnosis (#${card.idShort})**\n\nRoot cause analysis completed. Add \`decision:fix\`, \`decision:schedule\`, or \`decision:dismiss\`.`;
+        `**AI Agent — Diagnosis (#${card.idShort})**\n\nRoot cause analysis completed. Anyone in the team decides with a label: \`decision:fix\`, \`decision:schedule\`, or \`decision:dismiss\`.`;
       // Spec 5.1: what the diagnosis changed is restored, and named once.
       const restoredLine = run.restored.length ? `\n\nRestored after diagnosis: ${run.restored.join(', ')}` : '';
       await trello.addComment(card.id, `${diagnosis}${restoredLine}`);
@@ -197,4 +210,4 @@ async function runOperateStage({ card, config, trello, gh, gemini, telegram = nu
   });
 }
 
-module.exports = { runOperateStage, runOperateProbes, probeLogChecks };
+module.exports = { DECISION_LABELS, runOperateStage, runOperateProbes, probeLogChecks };

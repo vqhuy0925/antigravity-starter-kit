@@ -273,6 +273,7 @@ function verifyProjectRails({ gh, proj, worktrees, stage, storySlug, changedByRe
       changedFiles: changed,
       stage,
       docsDir: wt.isDocsRepo ? proj.docsDir : '__none__',
+      adrDir: wt.isDocsRepo ? proj.adrDir || 'docs/adr' : null,
       storySlug,
     });
     if (!res.ok) {

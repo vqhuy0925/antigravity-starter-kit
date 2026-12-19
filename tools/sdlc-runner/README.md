@@ -1,6 +1,6 @@
 # Level 4 Autonomous SDLC Runner (Antigravity CLI `agy` + Trello + GitHub)
 
-Runs the Level 4 AI SDLC loop unattended using **Antigravity CLI (`agy -p`)** (with optional `"cli": "gemini"` fallback for enterprise Gemini Code Assist users), **Trello** (stage board & approvals), and **GitHub** (`gh` CLI for branches, PRs, and merges).
+Runs the Level 4 AI SDLC loop unattended using **Antigravity CLI (`agy -p`)** (with optional `"cli": "gemini"` fallback for enterprise Gemini Code Assist users), **Trello** (stage board, questions and answers), and **GitHub** (`gh` CLI for branches, PRs, and merges).
 
 ## Quick Start (for `acme-app`)
 
@@ -13,7 +13,7 @@ See **[SETUP.md](SETUP.md)** for the full step-by-step setup guide (Antigravity 
 2. **Copy templates** from `tools/sdlc-runner/templates/` into your runner directory:
    - `config.example.json` -> `sdlc-level4.config.json`
    - `plan-policy.example.json` -> `plan-policy.json`
-   - `roles.example.json` -> `roles.json`
+   - `team.example.json` -> `team.json` (the Trello usernames whose comments count)
 3. **Create Trello Lists** matching your config (`Idea`, `Defined`, `Specified`, `Planned`, `Built`, `Verified`, `Staging`, `Operate`, `Done`).
 4. **Verify setup:**
    ```bash
@@ -24,6 +24,20 @@ See **[SETUP.md](SETUP.md)** for the full step-by-step setup guide (Antigravity 
    npx agy-kit level4 watch --config ./sdlc-level4.config.json --dry-run
    npx agy-kit level4 loop --config ./sdlc-level4.config.json
    ```
+
+## Where a person comes in
+
+**A stage stops only for an open question.** No label approves a specification, a plan, a pull request or a release. The people are one team (`team.json`): anyone in it answers any question, and a comment from anyone else does not count.
+
+| Stage | Goes on by itself when | Otherwise |
+|---|---|---|
+| Define, Design | no question is open in `questions.md` (the runner counts them). A separate read-only session checks the specification once before it is published | the questions are asked on the card; a comment from the team answers them |
+| Build | the plan escalates nothing (`plan-policy.json`, and the plan's `## Escalations`) | each escalation is a question (`[Build: <kind>]`); a comment answers: go on, or what to change |
+| Verify | every specialist of the review team votes `merge` and every rail holds. With `autoMerge` on the runner merges at the reviewed commit; off, a person in the team merges | each reason is a question (`[Verify: <reason>]`); the answer is recorded, and only an answer that changes code brings the check and the review again |
+| Deploy | the deploy agent judged the way back safe, `deployAutoRollback` is on, a `rollbackCommand` exists and an earlier release runs | the release is asked on the card; a comment whose first word is `release` starts it |
+| Operate | never: a person decides on every diagnosis | a label after the diagnosis: `decision:fix`, `decision:schedule`, `decision:dismiss` |
+
+Before each agent run the runner writes `.define/knowledge.md`, an index of what the project already knows: the decisions in force (`docs/adr/` in the documents repository, template in `templates/adr.md`), each story's questions with their answers, and the lessons. A decision in force binds: agents do not ask it again and do not go against it.
 
 ## How a stage runs
 

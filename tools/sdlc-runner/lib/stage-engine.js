@@ -10,6 +10,7 @@ const { StageFailure, formatFailureComment, tailOutput } = require('./failure');
 const { appendCardEvent } = require('./events');
 const { getBaseResult } = require('./base-check');
 const { prepareStageWorkspace } = require('./gemini');
+const { writeKnowledgeIndex } = require('./knowledge');
 const { AI_COMMENT_PREFIX } = require('./trello');
 const {
   runShellCommand,
@@ -342,6 +343,10 @@ async function runAgent(run, { stage, skill, files, timeoutMinutes }) {
     skillDir: resolveSkillDir(config, skill),
     files: { 'card.json': card, ...(files || {}) },
   });
+  // What the project already decided, from the run's own worktree. Never a reason to fail a stage.
+  if (run.def.knowledge !== false) {
+    writeKnowledgeIndex({ worktreePath: run.worktreePath, worktrees: run.worktrees, proj: run.def.proj });
+  }
   // Without a limit of the step's own, the agent runner chooses one by stage.
   const args = { stage, worktreePath: run.worktreePath, cardId: card.idShort, ...(timeoutMinutes ? { timeoutMinutes } : {}) };
   let res = null;

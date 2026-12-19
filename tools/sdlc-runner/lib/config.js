@@ -119,6 +119,8 @@ function loadConfig(configPath) {
       docsRepo,
       baseBranch: proj.baseBranch || raw.baseBranch || 'main',
       docsDir: proj.docsDir || 'docs/stories',
+      // Decision records that bind every story, in the documents repository.
+      adrDir: proj.adrDir || 'docs/adr',
       checkCommand: proj.checkCommand || 'npm test',
       e2eCommand: proj.e2eCommand || null,
       deployCommand,
@@ -136,6 +138,8 @@ function loadConfig(configPath) {
       healthChecks: Array.isArray(proj.healthChecks) ? proj.healthChecks : [],
       logChecks: Array.isArray(proj.logChecks) ? proj.logChecks : [],
       autoMerge: Boolean(proj.autoMerge ?? raw.autoMerge ?? false),
+      // On: a release whose way back the deploy agent judged safe goes out without asking anyone.
+      deployAutoRollback: Boolean(proj.deployAutoRollback ?? raw.deployAutoRollback ?? false),
     };
   }
 
@@ -188,7 +192,11 @@ function loadConfig(configPath) {
       lists,
     },
     telegram,
+    // The team: whose comment answers an open question. `rolesPath` is read only while there is no team file.
+    teamPath: path.resolve(baseDir, raw.teamPath || './team.json'),
     rolesPath: raw.rolesPath ? path.resolve(baseDir, raw.rolesPath) : null,
+    // A separate read-only session checks a specification before it is published.
+    designCheck: raw.designCheck !== false,
     planPolicyPath: raw.planPolicyPath ? path.resolve(baseDir, raw.planPolicyPath) : null,
     defaultProject: raw.defaultProject || Object.keys(projects)[0] || null,
     projects,

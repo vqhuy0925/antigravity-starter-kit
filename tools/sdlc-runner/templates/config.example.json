@@ -20,7 +20,8 @@
   "requireProjectLabel": true,
   "buildAuthors": ["your-trello-username"],
   "releaseAuthorizers": ["your-trello-username"],
-  "rolesPath": "./roles.json",
+  "teamPath": "./team.json",
+  "designCheck": true,
   "planPolicyPath": "./plan-policy.json",
   "trello": {
     "boardId": "YOUR_TRELLO_BOARD_ID",
@@ -83,7 +84,8 @@
       "rollbackCommand": null,
       "healthChecks": [],
       "logChecks": [],
-      "autoMerge": false
+      "autoMerge": false,
+      "deployAutoRollback": false
     }
   }
 }

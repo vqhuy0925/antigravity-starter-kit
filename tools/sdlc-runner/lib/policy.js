@@ -37,8 +37,10 @@ function getProjectRoles(roles, projectName) {
 }
 
 /**
- * Evaluate whether an implementation plan escalates to human approval (`plan:approved`).
- * Checks both `plan-policy.json` file globs and any non-empty `## Escalations` section in `plan.md`.
+ * What makes an implementation plan stop and ask: each reason (`<kind>: <what>`) becomes an open question
+ * of the Build stage in `questions.md`, and a person in the team answers it in a comment; no label is
+ * needed. Found in the plan's file list by the `plan-policy.json` globs (the agent's report alone is not
+ * trusted) and in each bullet of a `## Escalations` section of `plan.md` that is not `none`.
  */
 function evaluatePlanEscalation({ files = [], planMarkdown = '', policy = DEFAULT_PLAN_POLICY, projectName = null }) {
   const reasons = [];
@@ -57,15 +59,16 @@ function evaluatePlanEscalation({ files = [], planMarkdown = '', policy = DEFAUL
 
   const escMatch = planMarkdown.match(/##\s+Escalations\s*\r?\n([\s\S]*?)(?=\r?\n##\s+|$)/i);
   if (escMatch) {
-    const body = escMatch[1].trim();
-    if (body && !/^none\.?$/i.test(body) && !/^-+\s*none\.?$/i.test(body)) {
-      reasons.push(`plan.md escalations: ${body.split(/\r?\n/)[0].trim()}`);
+    for (const line of escMatch[1].split(/\r?\n/)) {
+      const item = line.replace(/^\s*(?:[-*+]|\d+\.)\s*/, '').trim();
+      if (item && !/^none\b[.:]?/i.test(item)) reasons.push(item);
     }
   }
 
+  const unique = [...new Set(reasons)];
   return {
-    escalates: reasons.length > 0,
-    reasons,
+    escalates: unique.length > 0,
+    reasons: unique,
   };
 }
 

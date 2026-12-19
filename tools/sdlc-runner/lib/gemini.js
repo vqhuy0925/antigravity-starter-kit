@@ -8,7 +8,9 @@ const { getStageModel } = require('./config');
 const STAGE_PROMPTS = {
   define: 'Follow .define/skill/SKILL.md for the Trello card in .define/card.json and context in .define/context.json.',
   design: 'Follow .define/skill/SKILL.md for the Trello card in .define/card.json and answers in .define/notes.json.',
-  'build-plan': 'Follow .define/skill/SKILL.md to plan the feature described in .define/context.json.',
+  'spec-check': 'Follow .define/skill/CHECK.md to check the specification of the story named in .define/context.json. Report only; change no file but .define/check.json.',
+  'build-plan': 'Follow .define/skill/SKILL.md to plan the feature described in .define/context.json. When .define/context.json has "answer": true, follow its section "When a person answered" instead of planning again.',
+  answer: 'Follow .define/skill/ANSWER.md to record the answers in .define/notes.json to the open questions of the Verify stage.',
   build: 'Follow .define/skill/SKILL.md to build the feature described in .define/context.json along its agreed plan.',
   review: 'Follow .define/skill/SKILL.md to review the change described in .define/context.json.',
   fix: 'Follow .define/skill/FIX.md to fix the findings in .define/review.json.',
