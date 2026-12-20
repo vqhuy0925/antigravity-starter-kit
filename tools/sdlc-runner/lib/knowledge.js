@@ -110,6 +110,7 @@ function buildKnowledgeIndex({
   const storiesPath = path.join(projectDir, docsDir);
   const adrPath = path.join(projectDir, adrDir);
   const lessonsPath = path.join(projectDir, 'docs', 'lessons.md');
+  const lessonsDirPath = path.join(projectDir, 'docs', 'lessons');
   const out = [
     `# Knowledge index: ${name || path.basename(projectDir)}`,
     '',
@@ -124,6 +125,7 @@ function buildKnowledgeIndex({
   }
   if (isDir(adrPath)) out.push(`- \`${rel(adrPath)}/\`: decisions that hold for the whole project (one file each, with its status)`);
   if (fs.existsSync(lessonsPath)) out.push(`- \`${rel(lessonsPath)}\`: what review and production taught`);
+  if (isDir(lessonsDirPath)) out.push(`- \`${rel(lessonsDirPath)}/\`: individual harness & project lessons (one file each)`);
   out.push(`- \`${rel(storiesPath)}/<n>-<slug>/\`: one folder per story (intent, questions with their answers, spec, plan)`, '');
 
   const decisions = readDecisions(adrPath, rel);
@@ -155,9 +157,28 @@ function buildKnowledgeIndex({
     out.push('');
   }
 
+  const lessonEntries = [];
+  const seenLessonIds = new Set();
   if (fs.existsSync(lessonsPath)) {
     const lessons = fs.readFileSync(lessonsPath, 'utf8').split(/\r?\n/).filter((l) => l.trim() && !/^# /.test(l)).slice(-lessonLines);
-    out.push('## Lessons', '', `From \`${rel(lessonsPath)}\` (the newest ${lessonLines} lines):`, '', ...lessons, '');
+    lessonEntries.push(...lessons);
+  }
+  if (isDir(lessonsDirPath)) {
+    const files = fs.readdirSync(lessonsDirPath).filter((f) => f.endsWith('.md')).sort();
+    for (const f of files) {
+      const id = f.replace(/\.md$/i, '');
+      if (seenLessonIds.has(id)) continue;
+      seenLessonIds.add(id);
+      const full = path.join(lessonsDirPath, f);
+      const title = firstHeading(full) || id;
+      lessonEntries.push(`- ${oneLine(title, answerLength)} (\`${rel(full)}\`)`);
+    }
+  }
+  if (lessonEntries.length > 0) {
+    out.push('## Lessons', '');
+    if (fs.existsSync(lessonsPath)) out.push(`From \`${rel(lessonsPath)}\` (the newest ${lessonLines} lines) and \`${rel(lessonsDirPath)}/\`:`, '');
+    else out.push(`From \`${rel(lessonsDirPath)}/\`:`, '');
+    out.push(...lessonEntries, '');
   }
   return `${out.join('\n').trimEnd()}\n`;
 }
@@ -171,7 +192,7 @@ function writeKnowledgeIndex({ worktreePath, worktrees, proj }) {
     const docs = (worktrees || []).find((wt) => wt.isDocsRepo) || (worktrees || [])[0];
     if (!docs || !proj || !proj.docsDir) return false;
     const adrDir = proj.adrDir || 'docs/adr';
-    if (!isDir(path.join(docs.wtPath, proj.docsDir)) && !isDir(path.join(docs.wtPath, adrDir))) return false;
+    if (!isDir(path.join(docs.wtPath, proj.docsDir)) && !isDir(path.join(docs.wtPath, adrDir)) && !isDir(path.join(docs.wtPath, 'docs', 'lessons'))) return false;
     const index = buildKnowledgeIndex({
       projectDir: docs.wtPath, docsDir: proj.docsDir, adrDir, rootDir: worktreePath, name: proj.name,
     });

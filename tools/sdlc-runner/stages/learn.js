@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
 const { getCardProject } = require('../lib/trello');
 const { getProjectConfig, getStageModel } = require('../lib/config');
@@ -8,7 +9,7 @@ const { RunnerState } = require('../lib/claims');
 const { runStage } = require('../lib/stage-engine');
 const { readCardEvents } = require('../lib/events');
 const { StageFailure } = require('../lib/failure');
-const { readOptionalFile, readOptionalJson, startFromBase } = require('./common');
+const { readOptionalFile, readOptionalJson, startFromBase, runShellCommand } = require('./common');
 
 const HARNESS_BASE = 'main';
 
@@ -122,6 +123,17 @@ async function runLearnStage({
 
       const ahead = Number(gh.git(['rev-list', '--count', `origin/${HARNESS_BASE}..HEAD`], worktreePath) || 0);
       if (result.change === 'proposed' && ahead > 0) {
+        if (!dryRun && (runCmd || fs.existsSync(path.join(worktreePath, 'package.json')))) {
+          const execCmd = runCmd || runShellCommand;
+          const testRes = await execCmd('npm test', worktreePath, 10 * 60 * 1000);
+          if (!testRes || !testRes.ok) {
+            throw new StageFailure({
+              failureClass: 'test',
+              cause: 'harness npm test failed in learn',
+              output: (testRes && (testRes.stderr || testRes.stdout)) || 'npm test failed',
+            });
+          }
+        }
         const mrBody = readOptionalFile(path.join(worktreePath, '.define/mr.md')) || commentText;
         gh.ensurePullRequest({
           worktreePath,
