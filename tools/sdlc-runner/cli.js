@@ -21,6 +21,9 @@ const { checkRequires, collectPreflight, runPreflight } = require('./lib/preflig
 const { RunnerState, releaseStaleClaims } = require('./lib/claims');
 const { getBaseResult } = require('./lib/base-check');
 const { appendCardEvent } = require('./lib/events');
+const { HarnessIncidentStore } = require('./lib/harness-incidents');
+const { classifyFailure } = require('./lib/harness-triage');
+const { runHarnessFixStage } = require('./stages/harness-fix');
 const { getProjectRepos } = require('./stages/common');
 
 function parseArgs(argv) {
@@ -384,6 +387,36 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
       // A blocked result does not count: cards that keep blocking would otherwise starve the queue.
       if (res && res.status !== 'waiting' && res.status !== 'skipped' && res.status !== 'blocked') {
         processed += 1;
+      }
+      if (config.selfHealEnabled && !dryRun && res && (res.status === 'failed' || res.status === 'blocked')) {
+        const triage = classifyFailure({ error: res.error || res.reason || '', stack: res.output || '', failingFile: res.failingFile || '' });
+        if (triage === 'harness') {
+          try {
+            const incidentStore = new HarnessIncidentStore({ logDir: config.logDir });
+            const recorded = incidentStore.recordFailure({
+              cardId: card.id,
+              stage: item.stage,
+              failureClass: res.failureClass || 'stage-error',
+              error: res.error || res.reason || '',
+              failingFile: res.failingFile || '',
+            });
+            if (recorded.shouldTrigger) {
+              await runHarnessFixStage({
+                incident: recorded.incident,
+                card,
+                config,
+                gh,
+                gemini,
+                telegram,
+                dryRun,
+                incidentStore,
+                ...(runCmd ? { runCmd } : {}),
+              });
+            }
+          } catch (_) {
+            // Self-heal errors are isolated and never crash the poll cycle.
+          }
+        }
       }
       summary.push({ stage: item.stage, card: card.idShort, ...res });
     }
