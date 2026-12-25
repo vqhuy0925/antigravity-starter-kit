@@ -90,6 +90,7 @@ async function runLearnStage({
     // Only a proposal reaches the kit's origin, never the work of a failed run.
     pushOnFailure: false,
     preflight: null,
+    skipSetup: true,
     steps: [
       { type: 'runner', name: 'base', run: (run) => bringBranchToBase({ gh, config, card, dryRun }, run) },
       {

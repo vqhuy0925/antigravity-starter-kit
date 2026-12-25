@@ -16,6 +16,7 @@ const PLACES = [
   { file: 'AGENTS.md', says: 'the map and the rules agents follow in this repository' },
   { file: 'GEMINI.md', says: 'the map and the rules agents follow in this repository' },
   { file: 'README.md', says: 'the rules of the product, its interfaces, known risks, the way back' },
+  { file: 'docs/project_profile.md', says: 'the project layers, verification commands, and repository layout' },
 ];
 
 function oneLine(text, max) {
@@ -127,6 +128,24 @@ function buildKnowledgeIndex({
   if (fs.existsSync(lessonsPath)) out.push(`- \`${rel(lessonsPath)}\`: what review and production taught`);
   if (isDir(lessonsDirPath)) out.push(`- \`${rel(lessonsDirPath)}/\`: individual harness & project lessons (one file each)`);
   out.push(`- \`${rel(storiesPath)}/<n>-<slug>/\`: one folder per story (intent, questions with their answers, spec, plan)`, '');
+
+  const ksearchCandidates = [
+    path.join(projectDir, 'docs', 'knowledge', 'tools', 'ksearch.mjs'),
+    path.join(projectDir, 'tools', 'ksearch.mjs'),
+  ];
+  try {
+    for (const entry of fs.readdirSync(projectDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name.endsWith('-knowledge')) {
+        ksearchCandidates.push(path.join(projectDir, entry.name, 'tools', 'ksearch.mjs'));
+      }
+    }
+  } catch (_) {}
+  const ksearchPath = ksearchCandidates.find((p) => fs.existsSync(p));
+  out.push('## Fast navigation (read before searching)', '');
+  if (ksearchPath) {
+    out.push(`- Run \`node ${rel(ksearchPath)} "<query>"\` first to locate domain specs and traceability paths before grepping.`);
+  }
+  out.push('- Locate exact symbols/files with `rg -n` (or `grep -rn`) first, then read only the targeted line ranges (`<= 150` lines) instead of scanning whole directories.', '');
 
   const decisions = readDecisions(adrPath, rel);
   const inForce = decisions.filter((d) => d.inForce);

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const { makeTempDir, makeGitFixture, fakeTrello, fakeAgent, git } = require('./fakes');
@@ -381,6 +382,61 @@ test('Telegram /retry clears failure labels and stage-engine notifies Telegram o
   });
   const actions = await tg.syncReplies({ trello });
   assert.strictEqual(actions[0].action, 'retry');
+  assert.strictEqual(actions[0].stage, 'build');
   assert.ok(trello.calls.some((c) => c[0] === 'removeLabelFromCard' && c[1] === 'c137' && c[2] === 'ai-build-failed'));
-  assert.match(sent[0].text, /Cleared failure labels on #137/);
+  assert.ok(!trello.calls.some((c) => c[0] === 'addComment' && c[1] === 'c137'), 'retry must not spam Trello comments');
+  assert.match(sent[0].text, /Cleared failure labels on #137 \(build\)/);
+});
+
+test('knowledge index includes Fast navigation and ksearch hint when present', () => {
+  const { buildKnowledgeIndex } = require('../../tools/sdlc-runner/lib/knowledge');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'knowledge-nav-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'docs', 'knowledge', 'tools'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'docs', 'knowledge', 'tools', 'ksearch.mjs'), '// ksearch\n');
+    const md = buildKnowledgeIndex({ projectDir: tmp, name: 'demo' });
+    assert.match(md, /## Fast navigation/);
+    assert.match(md, /docs\/knowledge\/tools\/ksearch\.mjs/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('stage-engine skips setupCommand when skipSetup is true', async () => {
+  const { runStage } = require('../../tools/sdlc-runner/lib/stage-engine');
+  const { RunnerState } = require('../../tools/sdlc-runner/lib/claims');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skip-setup-'));
+  try {
+    let setupRan = false;
+    const gh = {
+      git: () => '',
+      createWorktree: () => {},
+      removeWorktree: () => {},
+      getChangedFiles: () => [],
+    };
+    const res = await runStage({
+      name: 'define',
+      ctx: {
+        card: { id: 'c1', idShort: 1, name: 'Demo', desc: '', labels: [] },
+        config: { worktreeRoot: tmp, logDir: tmp, maxRepairRounds: 1, stageTimeoutMinutes: 5 },
+        trello: fakeTrello(),
+        gh,
+        gemini: {},
+        dryRun: true,
+        state: new RunnerState({ logDir: tmp }),
+        runCmd: async () => { setupRan = true; return { ok: true, exitCode: 0 }; },
+      },
+      proj: { name: 'demo', repoPath: tmp, baseBranch: 'main', docsDir: 'docs/stories', setupCommand: 'npm ci' },
+      branchName: 'sdlc/1-demo',
+      storySlug: '1-demo',
+      worktreeName: '1-define',
+      skipSetup: true,
+      steps: [],
+      onSuccess: async () => ({ status: 'ok' }),
+    });
+    assert.strictEqual(res.status, 'dry-run');
+    assert.strictEqual(setupRan, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

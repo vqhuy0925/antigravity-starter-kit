@@ -235,23 +235,25 @@ async function prepareWorkspace(run) {
     branchName: def.branchName,
     fromOrigin: def.fromOrigin === undefined ? true : def.fromOrigin,
   });
-  for (const wt of run.worktrees) {
-    if (!wt.setupCommand) continue;
-    const startedAt = now(run);
-    const before = captureTree(run);
-    const timeoutMs = (wt.checkTimeoutMinutes || config.checkTimeoutMinutes || 20) * 60 * 1000;
-    const logPath = run.logPathFor(`setup-${wt.key}`);
-    const res = await runCmd(wt.setupCommand, wt.wtPath, timeoutMs, null, logPath);
-    restoreTo(run, before, changesSince(run, before), { trackedOnly: true });
-    logEvent(run, `setup-${wt.key}`, res.ok ? 'green' : 'red', startedAt, logPath);
-    if (!res.ok) {
-      const why = res.startFailed ? 'could not start' : res.timedOut ? 'timed out' : `failed (exit ${res.exitCode})`;
-      throw new StageFailure({
-        failureClass: 'environment',
-        cause: `setupCommand ${why} in ${wt.key}: ${wt.setupCommand}`,
-        output: tailOutput(String(res.stdout || '').trim() ? res.stdout : res.stderr),
-        logPath,
-      });
+  if (!def.skipSetup) {
+    for (const wt of run.worktrees) {
+      if (!wt.setupCommand) continue;
+      const startedAt = now(run);
+      const before = captureTree(run);
+      const timeoutMs = (wt.checkTimeoutMinutes || config.checkTimeoutMinutes || 20) * 60 * 1000;
+      const logPath = run.logPathFor(`setup-${wt.key}`);
+      const res = await runCmd(wt.setupCommand, wt.wtPath, timeoutMs, null, logPath);
+      restoreTo(run, before, changesSince(run, before), { trackedOnly: true });
+      logEvent(run, `setup-${wt.key}`, res.ok ? 'green' : 'red', startedAt, logPath);
+      if (!res.ok) {
+        const why = res.startFailed ? 'could not start' : res.timedOut ? 'timed out' : `failed (exit ${res.exitCode})`;
+        throw new StageFailure({
+          failureClass: 'environment',
+          cause: `setupCommand ${why} in ${wt.key}: ${wt.setupCommand}`,
+          output: tailOutput(String(res.stdout || '').trim() ? res.stdout : res.stderr),
+          logPath,
+        });
+      }
     }
   }
 }

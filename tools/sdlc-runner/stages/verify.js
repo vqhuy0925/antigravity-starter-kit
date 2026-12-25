@@ -168,6 +168,35 @@ function readVote(file, aspect) {
   return { aspect, verdict: 'human', humanChecks: [{ reason: 'unverifiable', detail: 'Missing route.json' }] };
 }
 
+function readConsolidatedVotes(worktreePath, aspects) {
+  const routesPath = path.join(worktreePath, '.define', 'routes.json');
+  try {
+    const parsed = readOptionalJson(routesPath);
+    const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.votes) ? parsed.votes : null);
+    if (list) {
+      const byAspect = new Map(list.filter((v) => v && v.aspect).map((v) => [v.aspect, v]));
+      return aspects.map((aspect) => byAspect.get(aspect) || {
+        aspect,
+        verdict: 'human',
+        humanChecks: [{ reason: 'unverifiable', detail: `Missing ${aspect} vote in routes.json` }],
+      });
+    }
+  } catch (_) {
+    // Fall through to legacy single-file fallback or missing-vote error.
+  }
+  const singlePath = path.join(worktreePath, '.define', 'route.json');
+  if (fs.existsSync(singlePath)) {
+    const single = readVote(singlePath, aspects[0]);
+    if (single && single.aspect === 'any') return aspects.map((aspect) => ({ ...single, aspect }));
+    return aspects.map((aspect) => (single && single.aspect === aspect ? single : { ...single, aspect }));
+  }
+  return aspects.map((aspect) => ({
+    aspect,
+    verdict: 'human',
+    humanChecks: [{ reason: 'unverifiable', detail: 'Missing routes.json' }],
+  }));
+}
+
 /** Where the commits the review team voted on are kept while a story waits: outside every worktree. */
 function waitingRecordPath(config, card) {
   return path.join(config.logDir, 'verdicts', `${card.idShort}-waiting.json`);
@@ -407,20 +436,19 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
     run.data.screenshots = screenshots;
     let route;
     {
-      const votes = [];
+      const routesPath = path.join(run.worktreePath, '.define', 'routes.json');
       const votePath = path.join(run.worktreePath, '.define', 'route.json');
-      for (const aspect of ROUTE_ASPECTS) {
-        fs.rmSync(votePath, { force: true });
-        await run.readOnlyAgent({
-          name: `route-${aspect}`,
-          stage: 'route',
-          skill: 'sdlc-verify',
-          files: () => ({
-            'route-context.json': { aspect, storySlug, docsDir, ...(reposContext ? { repos: reposContext } : {}) },
-          }),
-        });
-        votes.push(readVote(votePath, aspect));
-      }
+      fs.rmSync(routesPath, { force: true });
+      fs.rmSync(votePath, { force: true });
+      await run.readOnlyAgent({
+        name: 'route-all',
+        stage: 'route',
+        skill: 'sdlc-verify',
+        files: () => ({
+          'route-context.json': { aspects: ROUTE_ASPECTS, storySlug, docsDir, ...(reposContext ? { repos: reposContext } : {}) },
+        }),
+      });
+      const votes = readConsolidatedVotes(run.worktreePath, ROUTE_ASPECTS);
       route = evaluateRouteDecision({
         votes,
         diffLines: facts.totalDiffLines,

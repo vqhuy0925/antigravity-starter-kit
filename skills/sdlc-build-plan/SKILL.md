@@ -15,6 +15,7 @@ You run the **Build-Plan stage** before any production code is written. No label
 ## Rules
 - Write **only** `<docsDir>/<storySlug>/plan.md`, `tasks.md`, `notes.md`, and test/test-tooling files. Never modify `src/` or production application code in this stage.
 - **A decision in force binds** (the index): plan within it. A plan that needs to go against one names it under `## Escalations`.
+- **Token-efficient reading:** read `.define/knowledge.md` and `spec.md` first, use `ksearch.mjs` (if listed) or targeted symbol search to find exact target files, and avoid reading unrelated modules.
 - In `plan.md` (at most 450 words plus 30 for each row of proof), include:
   - `## Files` listing every planned file path in backticks (e.g. `- \`src/routes/patients.ts\``) so `plan-policy.json` can check escalations.
   - `## Escalations`: one bullet for each thing the plan must not decide alone, as `- <kind>: <what, in one line>` with the kind one of `infrastructure`, `security`, `schema`, `personal data`, `dependency`, `open question`, `spec gap` — or `None.` if nothing escalates. Do not write the questions yourself: the runner writes each bullet into `questions.md` as `[Build: <kind>]` and asks the team.
