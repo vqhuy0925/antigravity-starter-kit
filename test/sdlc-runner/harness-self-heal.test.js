@@ -440,3 +440,25 @@ test('stage-engine skips setupCommand when skipSetup is true', async () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('syncIgnoredRuntimeFiles links .env and nested .pem files without copying .env.example or overwriting tracked files', () => {
+  const { syncIgnoredRuntimeFiles } = require('../../tools/sdlc-runner/stages/common');
+  const src = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-src-'));
+  const dst = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-dst-'));
+  try {
+    fs.writeFileSync(path.join(src, '.env'), 'SECRET=1\n');
+    fs.writeFileSync(path.join(src, '.env.example'), 'SECRET=\n');
+    fs.mkdirSync(path.join(src, 'service', 'src', 'main', 'resources'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'service', 'src', 'main', 'resources', 'privateKey.pem'), 'PEM\n');
+    fs.writeFileSync(path.join(dst, '.env'), 'EXISTING=1\n');
+
+    const synced = syncIgnoredRuntimeFiles(src, dst);
+    assert.deepStrictEqual(synced, ['service/src/main/resources/privateKey.pem']);
+    assert.strictEqual(fs.readFileSync(path.join(dst, '.env'), 'utf8'), 'EXISTING=1\n');
+    assert.strictEqual(fs.existsSync(path.join(dst, '.env.example')), false);
+    assert.strictEqual(fs.readFileSync(path.join(dst, 'service', 'src', 'main', 'resources', 'privateKey.pem'), 'utf8'), 'PEM\n');
+  } finally {
+    fs.rmSync(src, { recursive: true, force: true });
+    fs.rmSync(dst, { recursive: true, force: true });
+  }
+});

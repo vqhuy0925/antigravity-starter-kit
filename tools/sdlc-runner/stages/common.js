@@ -211,6 +211,59 @@ function bridgeWorkspaceContext({ worktreePath, worktrees }) {
   fs.writeFileSync(path.join(worktreePath, 'GEMINI.md'), lines.join('\n'), 'utf8');
 }
 
+const IGNORED_SYNC_SKIP_DIRS = new Set(['.git', 'node_modules', 'build', 'dist', 'target', '.gradle', '.quasar', '.next']);
+
+/**
+ * Symlink (or copy on EPERM) gitignored runtime config/key files (`.env`, `.env.*`, `*.pem`,
+ * `local.properties`) from `repoPath` into `worktreePath` when missing, so worktrees do not fail
+ * with false environment/base-red errors.
+ */
+function syncIgnoredRuntimeFiles(repoPath, worktreePath) {
+  if (!repoPath || !worktreePath) return [];
+  const srcRoot = path.resolve(repoPath);
+  const dstRoot = path.resolve(worktreePath);
+  if (srcRoot === dstRoot || !fs.existsSync(srcRoot) || !fs.existsSync(dstRoot)) return [];
+
+  const synced = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (_) {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (!IGNORED_SYNC_SKIP_DIRS.has(entry.name)) walk(path.join(dir, entry.name));
+        continue;
+      }
+      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+      const name = entry.name;
+      const isRuntimeFile = /^(?:\.env(?:\..+)?|local\.properties)$/i.test(name) || /\.pem$/i.test(name);
+      if (!isRuntimeFile || /\.(?:example|template|sample)$/i.test(name)) continue;
+
+      const src = path.join(dir, name);
+      const rel = path.relative(srcRoot, src);
+      const dst = path.join(dstRoot, rel);
+      if (fs.existsSync(dst)) continue;
+      try {
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        try {
+          fs.symlinkSync(src, dst);
+        } catch (err) {
+          if (err && (err.code === 'EPERM' || err.code === 'EXDEV')) fs.copyFileSync(src, dst);
+          else throw err;
+        }
+        synced.push(rel.replace(/\\/g, '/'));
+      } catch (_) {
+        // Non-fatal: setupCommand may handle project-specific files.
+      }
+    }
+  };
+  walk(srcRoot);
+  return synced;
+}
+
 /** Create git worktree(s) for a single-repo or multi-repo project inside `worktreePath`. */
 function createProjectWorktrees({ gh, proj, worktreePath, branchName, fromOrigin = true }) {
   const repos = getProjectRepos(proj);
@@ -227,6 +280,7 @@ function createProjectWorktrees({ gh, proj, worktreePath, branchName, fromOrigin
       baseBranch: repo.baseBranch,
       fromOrigin,
     });
+    syncIgnoredRuntimeFiles(repo.repoPath, wtPath);
     return { ...repo, wtPath };
   });
   bridgeWorkspaceContext({ worktreePath, worktrees });
@@ -344,6 +398,7 @@ module.exports = {
   getWorkspaceDocsDir,
   getReposContext,
   bridgeWorkspaceContext,
+  syncIgnoredRuntimeFiles,
   createProjectWorktrees,
   removeProjectWorktrees,
   verifyProjectRails,

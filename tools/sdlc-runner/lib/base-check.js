@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { StageFailure, tailOutput } = require('./failure');
-const { runShellCommand } = require('../stages/common');
+const { runShellCommand, syncIgnoredRuntimeFiles } = require('../stages/common');
 
 /** The commit `origin/<baseBranch>` points at, after a fetch. */
 function baseSha(gh, repo) {
@@ -44,6 +44,7 @@ async function getBaseResult({ gh, repo, command, config, runCmd = runShellComma
   fs.mkdirSync(runsDir, { recursive: true });
 
   gh.createDetachedWorktree({ repoPath: repo.repoPath, worktreePath, ref: `origin/${repo.baseBranch}` });
+  syncIgnoredRuntimeFiles(repo.repoPath, worktreePath);
   try {
     if (repo.setupCommand) {
       const setupLog = path.join(runsDir, `base-${repo.key}-${sha7}-setup.log`);
