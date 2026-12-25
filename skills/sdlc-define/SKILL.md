@@ -24,9 +24,9 @@ You run the **Define stage** for one Trello card without a human in the loop. A 
 - The people are one team: any member answers any question. Name no person and no role, in any file or comment.
 
 ## Output
-1. `<docsDir>/<storySlug>/intent.md` (at most 300 words): `# Intent: <title>`, `## Problem`, `## Outcome wanted`, `## Not stated`, `## Constraints`, `## Decided by AI`.
-2. `<docsDir>/<storySlug>/questions.md` (at most 150 words plus 90 for each question):
-   - `## Self-answered by the AI` (`### S-00n self-answered: ...`, with the source: the card, a file, a decision record).
-   - `## Open`: each question as `### Q-00n [Define] open: <question>`, then `Why it matters:`, `AI proposal:` and an empty `Answer:`. If none, write `None: the card settles everything this story builds.`
+1. `<docsDir>/<storySlug>/intent.md` (at most 150 words, bullet-first): `# Intent: <title>`, `## Problem`, `## Outcome wanted`, `## Not stated`, `## Constraints`, `## Decided by AI`.
+2. `<docsDir>/<storySlug>/questions.md` (keep `Self-answered` to 1 line per item):
+   - `## Self-answered by the AI` (`- S-00n: <conclusion> (source: <file/ADR>)`).
+   - `## Open`: write plain, non-jargon questions a business/product owner can answer in 5 seconds (`### Q-00n [Define] open: <clear question>`, `Why it matters:` 1 line, `AI proposal:` concrete default so replying `go on` works, `Answer:`). If none, write `None: the card settles everything this story builds.`
    The runner counts the open questions itself: a `Q-` heading that does not say `answered` is open.
-3. `.define/comment.md` (at most 120 words plus 40 for each question): start with `**AI Agent — Define (#<idShort>)**`, then three parts: **Done** (the draft intent in one or two sentences), **Open** (each open question with its id and your proposal, or `nothing`), **Details** (the files on the branch). Say that anyone in the team answers in a comment on the card and that Design starts when the questions are answered.
+3. `.define/comment.md` (at most 100 words plus 35 for each question): start with `**AI Agent — Define (#<idShort>)**`, then **Done** (1–2 sentences), **Open** (each question in plain language + `AI proposal`, or `nothing`), **Details** (branch & files). Say that anyone in the team can reply `go on` to accept proposals or answer per question.

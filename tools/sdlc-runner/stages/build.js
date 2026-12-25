@@ -129,11 +129,11 @@ async function runBuildStage({ card, config, trello, gh, gemini, telegram = null
   /** The plan waits: the question comment (its heading is what a reply is counted from) and `ai-planned`. */
   const askTheTeam = async (run, open, reasons, agentNote = '') => {
     const lines = [
-      `${PLAN_MARKER} (#${card.idShort})** (a plan goes ahead by itself unless it touches one of these)`,
+      `${PLAN_MARKER} (#${card.idShort})** (reply \`go on\` to approve AI defaults, or specify changes)`,
       '',
       ...open.map(questionLine),
       '',
-      `Read \`plan.md\`, \`tasks.md\` and the acceptance tests on \`${branchName}\`; the questions are in \`questions.md\`. ${HOW_TO_ANSWER} The build starts when they are answered.`,
+      `Branch: \`${branchName}\` (\`plan.md\`, \`questions.md\`). ${HOW_TO_ANSWER}`,
     ];
     if (agentNote.trim()) lines.push('', '---', '', agentNote.trim());
     const body = lines.join('\n');
