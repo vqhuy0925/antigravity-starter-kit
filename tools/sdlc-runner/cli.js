@@ -267,6 +267,56 @@ async function prePass({ config, trello, gh, state, runCmd, dryRun, cardsByList 
   return { summary, skip };
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+function acquireLoopLock({
+  logDir,
+  pid = process.pid,
+  isAlive = isProcessAlive,
+  forceReplace = false,
+  killFn = (p) => { try { process.kill(p, 'SIGTERM'); } catch (_) {} },
+}) {
+  if (!logDir) return null;
+  const lockFile = path.join(logDir, 'loop.pid');
+  fs.mkdirSync(logDir, { recursive: true });
+  if (fs.existsSync(lockFile)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      const oldPid = Number(prev && prev.pid);
+      if (oldPid && oldPid !== pid && isAlive(oldPid)) {
+        if (!forceReplace) {
+          throw new Error(`Another sdlc-runner loop is already running (pid ${oldPid})`);
+        }
+        killFn(oldPid);
+      }
+    } catch (err) {
+      if (err && /already running/.test(err.message)) throw err;
+    }
+  }
+  fs.writeFileSync(lockFile, JSON.stringify({ pid, startedAt: new Date().toISOString() }, null, 2), 'utf8');
+  return lockFile;
+}
+
+function releaseLoopLock({ logDir, pid = process.pid }) {
+  if (!logDir) return;
+  const lockFile = path.join(logDir, 'loop.pid');
+  if (!fs.existsSync(lockFile)) return;
+  try {
+    const cur = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+    if (Number(cur && cur.pid) === pid) fs.unlinkSync(lockFile);
+  } catch (_) {
+    // Ignore corrupt lock on cleanup.
+  }
+}
+
 function shouldRunOperateProbes({ config, dryRun, now = Date.now() }) {
   const intervalMin = config.operateProbeIntervalMinutes;
   if (!intervalMin || intervalMin <= 0 || dryRun || !config.logDir) return { run: true, stateFile: null };
@@ -552,6 +602,9 @@ async function main() {
   }
 
   if (opts.command === 'loop') {
+    const forceReplace = process.env.SDLC_SUPERVISOR === '1';
+    acquireLoopLock({ logDir: config.logDir, forceReplace });
+    process.once('exit', () => releaseLoopLock({ logDir: config.logDir }));
     const intervalMs = config.pollIntervalMinutes * 60 * 1000;
     console.log(`Starting Level 4 Antigravity (${config.cli}) SDLC loop (every ${config.pollIntervalMinutes}m)...`);
     // eslint-disable-next-line no-constant-condition
@@ -611,4 +664,6 @@ module.exports = {
   runDoctor,
   shouldRunOperateProbes,
   recordOperateProbeRun,
+  acquireLoopLock,
+  releaseLoopLock,
 };

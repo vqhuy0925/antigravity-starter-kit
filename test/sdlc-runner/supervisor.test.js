@@ -9,7 +9,8 @@ const { makeTempDir, makeGitFixture, fakeTrello, git } = require('./fakes');
 const { GitHubClient } = require('../../tools/sdlc-runner/lib/github');
 const { RunnerState } = require('../../tools/sdlc-runner/lib/claims');
 const { HarnessIncidentStore } = require('../../tools/sdlc-runner/lib/harness-incidents');
-const { checkAndAdvance } = require('../../tools/sdlc-runner/supervisor');
+const { checkAndAdvance, cleanupOrphanLoops } = require('../../tools/sdlc-runner/supervisor');
+const { acquireLoopLock, releaseLoopLock } = require('../../tools/sdlc-runner/cli');
 
 function makeSupervisorFixture() {
   const fixture = makeGitFixture({ files: { 'README.md': 'v1\n' } });
@@ -130,4 +131,32 @@ test('TC33-TC34: canary fail (npm test or doctor) rolls back to prevSha, restart
     assert.strictEqual(tgMessages.length, 1);
     assert.ok(state.getBlocked('card-101'), 'hold must NOT be cleared on rollback');
   }
+});
+
+test('single-instance loop lock prevents duplicate loops and supervisor cleans orphan loops', () => {
+  const logDir = makeTempDir();
+  acquireLoopLock({ logDir, pid: 2222, isAlive: () => true });
+
+  // Second loop without forceReplace is rejected
+  assert.throws(
+    () => acquireLoopLock({ logDir, pid: 3333, isAlive: (p) => p === 2222 }),
+    /already running \(pid 2222\)/,
+  );
+
+  // Supervisor cleans orphan PIDs without touching activePid or self
+  const killed = [];
+  const res = cleanupOrphanLoops({
+    logDir,
+    activePid: 4444,
+    isAlive: (p) => p === 2222 || p === 4444,
+    findLoopPids: () => [2222, 4444, process.pid],
+    killFn: (p) => killed.push(p),
+  });
+  assert.deepStrictEqual(res, [2222]);
+  assert.deepStrictEqual(killed, [2222]);
+
+  // Force replace succeeds and releaseLoopLock cleans up own lock
+  acquireLoopLock({ logDir, pid: 5555, isAlive: () => true, forceReplace: true, killFn: (p) => killed.push(p) });
+  releaseLoopLock({ logDir, pid: 5555 });
+  assert.strictEqual(fs.existsSync(path.join(logDir, 'loop.pid')), false);
 });
