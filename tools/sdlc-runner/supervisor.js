@@ -1,7 +1,8 @@
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const { loadConfig } = require('./lib/config');
 const { GitHubClient } = require('./lib/github');
 const { TrelloClient } = require('./lib/trello');
@@ -42,6 +43,65 @@ async function clearCardHolds({ cardId, trello, state }) {
   }
 }
 
+function defaultIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+function defaultFindLoopPids() {
+  if (process.platform === 'win32') return [];
+  try {
+    const out = execFileSync('pgrep', ['-f', 'sdlc-runner/cli.js loop'], { encoding: 'utf8' });
+    return out.split(/\r?\n/).map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0);
+  } catch (_) {
+    return [];
+  }
+}
+
+/**
+ * Terminate any orphaned `cli.js loop` processes (from `loop.pid` or `findLoopPids`)
+ * that are not the supervisor's active child, ensuring only a single loop runs.
+ */
+function cleanupOrphanLoops({
+  logDir = null,
+  activePid = null,
+  isAlive = defaultIsAlive,
+  findLoopPids = defaultFindLoopPids,
+  killFn = (p) => { try { process.kill(p, 'SIGTERM'); } catch (_) {} },
+} = {}) {
+  const candidates = new Set(findLoopPids() || []);
+  const lockFile = logDir ? path.join(logDir, 'loop.pid') : null;
+  if (lockFile && fs.existsSync(lockFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      const lockPid = Number(parsed && parsed.pid);
+      if (lockPid > 0) candidates.add(lockPid);
+    } catch (_) {
+      // Ignore corrupt lock file.
+    }
+  }
+  const killed = [];
+  for (const pid of candidates) {
+    if (pid === process.pid || (activePid && pid === activePid)) continue;
+    if (isAlive(pid)) {
+      killFn(pid);
+      killed.push(pid);
+    }
+  }
+  if (killed.length > 0 && lockFile && fs.existsSync(lockFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      if (killed.includes(Number(parsed && parsed.pid))) fs.unlinkSync(lockFile);
+    } catch (_) {}
+  }
+  return killed;
+}
+
 /**
  * Single supervisor check cycle:
  * - Fetch `origin/main` in `harnessRepo`.
@@ -62,7 +122,9 @@ async function checkAndAdvance({
   stopLoop,
   startLoop,
   triggerPoll = async () => {},
+  cleanupOrphans = null,
 }) {
+  if (typeof cleanupOrphans === 'function') cleanupOrphans();
   const execCmd = runCmd || runShellCommand;
   gh.git(['fetch', 'origin', 'main'], harnessRepo);
   const prevSha = gh.git(['rev-parse', 'HEAD'], harnessRepo).trim();
@@ -133,9 +195,11 @@ function startSupervisor({ configPath, harnessRepo = path.resolve(__dirname, '..
   let child = null;
   const startLoop = async () => {
     if (child && !child.killed) return;
+    cleanupOrphanLoops({ logDir: config.logDir, activePid: null });
     child = spawn(process.execPath, [path.join(__dirname, 'cli.js'), 'loop', '--config', configPath], {
       cwd: harnessRepo,
       stdio: 'inherit',
+      env: { ...process.env, SDLC_SUPERVISOR: '1' },
     });
   };
   const stopLoop = async () => {
@@ -149,10 +213,11 @@ function startSupervisor({ configPath, harnessRepo = path.resolve(__dirname, '..
   const triggerPoll = async () => {
     await runShellCommand(`node tools/sdlc-runner/cli.js watch --config ${configPath}`, harnessRepo, 5 * 60 * 1000).catch(() => {});
   };
+  const cleanupOrphans = () => cleanupOrphanLoops({ logDir: config.logDir, activePid: child ? child.pid : null });
 
   startLoop();
   const timer = setInterval(() => {
-    checkAndAdvance({ harnessRepo, configPath, gh, telegram, incidentStore, trello, state, stopLoop, startLoop, triggerPoll }).catch(() => {});
+    checkAndAdvance({ harnessRepo, configPath, gh, telegram, incidentStore, trello, state, stopLoop, startLoop, triggerPoll, cleanupOrphans }).catch(() => {});
   }, intervalMs);
 
   return { stop: async () => { clearInterval(timer); await stopLoop(); } };
@@ -172,5 +237,6 @@ module.exports = {
   checkAndAdvance,
   extractMergedRootCauses,
   clearCardHolds,
+  cleanupOrphanLoops,
   startSupervisor,
 };
