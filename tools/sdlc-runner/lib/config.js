@@ -163,6 +163,7 @@ function loadConfig(configPath) {
     logDir,
     releaseRoot: path.resolve(baseDir, raw.releaseRoot || '.sdlc-releases'),
     pollIntervalMinutes: Number(raw.pollIntervalMinutes || 15),
+    operateProbeIntervalMinutes: raw.operateProbeIntervalMinutes != null ? Number(raw.operateProbeIntervalMinutes) : null,
     maxIssuesPerRun: Number(raw.maxIssuesPerRun || 2),
     lockMinutes: Number(raw.lockMinutes || 60),
     stageTimeoutMinutes: Number(raw.stageTimeoutMinutes || 20),
