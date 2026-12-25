@@ -366,7 +366,7 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
 
   // 0. Sync incoming human replies from Telegram group to Trello first
   if (telegram && typeof telegram.syncReplies === 'function' && telegram.isConfigured()) {
-    const replies = await telegram.syncReplies({ trello, dryRun });
+    const replies = await telegram.syncReplies({ trello, dryRun, state: runnerState });
     for (const r of replies) {
       summary.push({ stage: 'telegram-reply', ...r });
     }
@@ -466,7 +466,7 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
         processed += 1;
       }
       if (config.selfHealEnabled && !dryRun && res && (res.status === 'failed' || res.status === 'blocked')) {
-        const triage = classifyFailure({ error: res.error || res.reason || '', stack: res.output || '', failingFile: res.failingFile || '' });
+        const triage = classifyFailure({ error: res.error || res.reason || '', stack: res.output || '', failingFile: res.failingFile || '', failureClass: res.failureClass || null });
         if (triage === 'harness') {
           try {
             const incidentStore = new HarnessIncidentStore({ logDir: config.logDir });

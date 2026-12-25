@@ -19,13 +19,14 @@ function parseTelegramReplyText(rawText, trackedStage = null) {
   let explicitCardShort = null;
   let body = text;
 
-  const cmdMatch = text.match(/^\/(release|approve|fix|schedule|dismiss|answer)\s+#?(\d+)(?:\s+([\s\S]*))?$/i);
+  const cmdMatch = text.match(/^\/(release|approve|fix|schedule|dismiss|answer|retry|redo)\s+#?(\d+)(?:\s+([\s\S]*))?$/i);
   if (cmdMatch) {
     explicitCardShort = Number(cmdMatch[2]);
     const cmd = cmdMatch[1].toLowerCase();
     const rest = (cmdMatch[3] || '').trim();
     // `/release 12` writes the comment whose first word is `release`; `/approve` and `/answer` are plain comments.
     if (cmd === 'release') return { cardShort: explicitCardShort, action: 'comment', text: rest ? `release ${rest}` : 'release' };
+    if (cmd === 'retry' || cmd === 'redo') return { cardShort: explicitCardShort, action: 'retry', text: rest || cmd };
     const isComment = cmd === 'answer' || cmd === 'approve';
     return {
       cardShort: explicitCardShort,
@@ -198,7 +199,7 @@ class TelegramClient {
   /**
    * Poll Telegram group replies and translate them into Trello comments or human-gate labels.
    */
-  async syncReplies({ trello, dryRun = false }) {
+  async syncReplies({ trello, dryRun = false, state: runnerState = null }) {
     if (!this.isConfigured()) return [];
 
     const state = this.loadState();
@@ -266,6 +267,16 @@ class TelegramClient {
         let confirmation = `✅ Recorded reply on Trello #${targetCardShort}. The stage that asked reads it on the next poll.`;
         if (targetStage === 'deploy' && !/^\s*release\b(?!-)/i.test(finalParsed.text)) {
           confirmation = `✅ Recorded reply on Trello #${targetCardShort}. To release, the reply must start with the word "release".`;
+        } else if (finalParsed.action === 'retry') {
+          const failureLabels = [
+            'ai-define-failed', 'ai-design-failed', 'ai-build-failed', 'ai-verify-failed',
+            'ai-release-failed', 'ai-operate-failed', 'ai-learn-failed', 'ai-blocked:env', 'base-red',
+          ];
+          for (const lbl of failureLabels) {
+            await trello.removeLabelFromCard(targetCardId, lbl).catch(() => {});
+          }
+          if (runnerState && typeof runnerState.clearBlocked === 'function') runnerState.clearBlocked(targetCardId);
+          confirmation = `🔄 Cleared failure labels on #${targetCardShort}. The stage will rerun on the next poll.`;
         } else if (['fix', 'schedule', 'dismiss'].includes(finalParsed.action) && targetStage === 'operate') {
           await trello.addLabelToCard(targetCardId, `decision:${finalParsed.action}`, 'orange');
           confirmation = `✅ Added \`decision:${finalParsed.action}\` to #${targetCardShort}.`;

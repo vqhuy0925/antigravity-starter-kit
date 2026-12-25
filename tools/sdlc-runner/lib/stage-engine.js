@@ -210,7 +210,8 @@ async function checkPreflight(run) {
   const { def } = run;
   if (!def.preflight) return;
   const startedAt = now(run);
-  const { config, runCmd } = def.ctx;
+  const { config } = def.ctx;
+  const runCmd = def.ctx.runCmd || runShellCommand;
   const res = await runPreflight({ config, proj: def.proj, set: def.preflight, runCmd, tools: true });
   logEvent(run, 'preflight', res.ok ? 'green' : 'red', startedAt);
   if (res.ok) return;
@@ -829,7 +830,7 @@ function blockKey(failureClass, cause) {
  */
 async function reportFailure(run, failure) {
   const { def } = run;
-  const { card, trello, state, dryRun } = def.ctx;
+  const { card, trello, telegram, state, dryRun } = def.ctx;
   const failureClass = failure.failureClass;
   const blocked = failureClass === 'environment' || failureClass === 'base-red';
   const result = { status: blocked ? 'blocked' : 'failed', failureClass, error: failure.cause };
@@ -863,6 +864,12 @@ async function reportFailure(run, failure) {
     }
   } catch (_) {
     state.addPendingReport(card.id, { labels: [label], comment: repeat ? null : comment });
+  }
+  if (!repeat && telegram && typeof telegram.isConfigured === 'function' && telegram.isConfigured()) {
+    const icon = blocked ? '⚠️' : '❌';
+    await telegram.sendMessage(
+      `${icon} [#${card.idShort}] ${def.name} ${result.status} (${failureClass}): ${failure.cause}\nReply /retry ${card.idShort} to rerun.`,
+    ).catch(() => {});
   }
   return result;
 }
@@ -955,7 +962,7 @@ function outcomeName(result) {
  */
 async function runStage(def) {
   const run = createRun(def);
-  const { card, trello, state, dryRun } = def.ctx;
+  const { card, trello, telegram, state, dryRun } = def.ctx;
   const startedAt = now(run);
 
   state.recordClaim(card.id, def.name);

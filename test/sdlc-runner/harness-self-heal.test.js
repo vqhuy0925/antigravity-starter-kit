@@ -89,6 +89,7 @@ test('TC09-TC13: classifyFailure separates harness, app, and transient signals',
   assert.strictEqual(classifyFailure({ error: 'connect ETIMEDOUT 1.2.3.4:443' }), 'transient');
   assert.strictEqual(classifyFailure({ error: 'HTTP 429 Too Many Requests' }), 'transient');
   assert.strictEqual(classifyFailure({ error: 'HTTP 503 Service Unavailable', stack: 'at TrelloClient (tools/sdlc-runner/lib/trello.js:55:11)' }), 'transient');
+  assert.strictEqual(classifyFailure({ error: 'runCmd is not a function', failureClass: 'harness' }), 'harness');
 });
 
 // ---------------------------------------------------------------------------
@@ -355,4 +356,31 @@ test('operateProbeIntervalMinutes throttles Operate probes separately from pollI
   // 5 minutes later: runs again
   const g3 = shouldRunOperateProbes({ config: cfg, dryRun: false, now: 1_300_000 });
   assert.strictEqual(g3.run, true);
+});
+
+test('Telegram /retry clears failure labels and stage-engine notifies Telegram on failure', async () => {
+  const { TelegramClient, parseTelegramReplyText } = require('../../tools/sdlc-runner/lib/telegram');
+  const parsed = parseTelegramReplyText('/retry 137 fix again');
+  assert.deepStrictEqual(parsed, { cardShort: 137, action: 'retry', text: 'fix again' });
+
+  const trello = fakeTrello();
+  trello.getCardByShortId = async () => ({ id: 'c137', idShort: 137, labels: [{ name: 'ai-build-failed' }] });
+  const sent = [];
+  const tg = new TelegramClient({
+    enabled: true,
+    botToken: 'tok',
+    chatId: '-100',
+    allowedUserIds: ['42'],
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/getUpdates')) {
+        return { ok: true, json: async () => ({ ok: true, result: [{ update_id: 1, message: { message_id: 9, chat: { id: -100 }, from: { id: 42, username: 'huy' }, text: '/retry 137' } }] }) };
+      }
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: 10 } }) };
+    },
+  });
+  const actions = await tg.syncReplies({ trello });
+  assert.strictEqual(actions[0].action, 'retry');
+  assert.ok(trello.calls.some((c) => c[0] === 'removeLabelFromCard' && c[1] === 'c137' && c[2] === 'ai-build-failed'));
+  assert.match(sent[0].text, /Cleared failure labels on #137/);
 });
