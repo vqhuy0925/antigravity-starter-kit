@@ -373,6 +373,10 @@ async function runVerifyStage({ card, config, trello, gh, gemini, telegram = nul
   // Today's E2E run as a gate: screenshots land in the evidence directory that onSuccess uploads.
   const e2eGate = async (run) => {
     const { env } = run.gateEnv();
+    if (env && env.SDLC_EVIDENCE_DIR) {
+      fs.rmSync(env.SDLC_EVIDENCE_DIR, { recursive: true, force: true });
+      fs.mkdirSync(env.SDLC_EVIDENCE_DIR, { recursive: true });
+    }
     for (const wt of run.worktrees) {
       if (!wt.e2eCommand || countCommitsAhead(gh, wt.wtPath, wt.baseBranch) === 0) continue;
       const timeoutMs = (wt.e2eTimeoutMinutes || config.e2eTimeoutMinutes || 15) * 60 * 1000;

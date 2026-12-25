@@ -16,12 +16,12 @@ You run the **Build-Plan stage** before any production code is written. No label
 - Write **only** `<docsDir>/<storySlug>/plan.md`, `tasks.md`, `notes.md`, and test/test-tooling files. Never modify `src/` or production application code in this stage.
 - **A decision in force binds** (the index): plan within it. A plan that needs to go against one names it under `## Escalations`.
 - **Token-efficient reading:** read `.define/knowledge.md` and `spec.md` first, use `ksearch.mjs` (if listed) or targeted symbol search to find exact target files, and avoid reading unrelated modules.
-- In `plan.md` (at most 450 words plus 30 for each row of proof), include:
+- In `plan.md` (at most 200 words plus 25 for each row of proof, bullet-first), include:
   - `## Files` listing every planned file path in backticks (e.g. `- \`src/routes/patients.ts\``) so `plan-policy.json` can check escalations.
-  - `## Escalations`: one bullet for each thing the plan must not decide alone, as `- <kind>: <what, in one line>` with the kind one of `infrastructure`, `security`, `schema`, `personal data`, `dependency`, `open question`, `spec gap` — or `None.` if nothing escalates. Do not write the questions yourself: the runner writes each bullet into `questions.md` as `[Build: <kind>]` and asks the team.
+  - `## Escalations`: if touching `schema`, `security`, `personal data`, `infrastructure`, or an open decision, write ONE clear human-readable bullet per change explaining **what** it changes, **risk/impact** (e.g. new table vs altering existing data), **affected file(s)**, and **default proposal (`go on`)** as `- <kind>: <what & risk in plain language> (<file>) — Proposal: go on`; write `None.` if nothing escalates. Do not emit raw file paths without context.
 - In `tasks.md`, break the work into small, ordered TDD tasks (`- [ ] ...`).
 - Write the acceptance tests for each `AC-xx` in `spec.md` and verify they fail before implementation begins.
-- `notes.md`: at most 350 words for each run.
+- `notes.md`: at most 100 words (only record non-obvious constraints/findings).
 - Do not commit; the runner commits. Do not run `git push`, `git config`, or `git remote`.
 
 ## When a person answered (`answer: true`)

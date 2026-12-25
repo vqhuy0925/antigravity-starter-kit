@@ -49,21 +49,25 @@ function evaluatePlanEscalation({ files = [], planMarkdown = '', policy = DEFAUL
     ...((projectName && policy.projects && policy.projects[projectName]) || {}),
   };
 
-  for (const [category, patterns] of Object.entries(rules)) {
-    for (const file of files) {
-      if (matchesAny(file, patterns)) {
-        reasons.push(`${category}: ${file}`);
-      }
-    }
-  }
-
+  const escItems = [];
   const escMatch = planMarkdown.match(/##\s+Escalations\s*\r?\n([\s\S]*?)(?=\r?\n##\s+|$)/i);
   if (escMatch) {
     for (const line of escMatch[1].split(/\r?\n/)) {
       const item = line.replace(/^\s*(?:[-*+]|\d+\.)\s*/, '').trim();
-      if (item && !/^none\b[.:]?/i.test(item)) reasons.push(item);
+      if (item && !/^none\b[.:]?/i.test(item)) escItems.push(item);
     }
   }
+
+  for (const [category, patterns] of Object.entries(rules)) {
+    for (const file of files) {
+      if (matchesAny(file, patterns)) {
+        const baseName = file.split(/[\\/]/).pop();
+        const alreadyExplained = escItems.some((item) => item.includes(file) || (baseName && item.includes(baseName)));
+        if (!alreadyExplained) reasons.push(`${category}: ${file}`);
+      }
+    }
+  }
+  reasons.push(...escItems);
 
   const unique = [...new Set(reasons)];
   return {
