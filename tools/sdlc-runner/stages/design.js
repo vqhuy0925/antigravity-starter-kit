@@ -119,6 +119,7 @@ async function runDesignStage({ card, config, trello, gh, gemini, telegram = nul
     worktreeName: `${card.idShort}-design`,
     fromOrigin: false,
     preflight: null,
+    skipSetup: true,
     steps: [
       {
         type: 'agent',

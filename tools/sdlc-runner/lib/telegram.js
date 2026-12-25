@@ -239,10 +239,12 @@ class TelegramClient {
           targetCardId = found.id;
           targetCardShort = found.idShort;
           const labels = (found.labels || []).map((l) => l.name);
-          if (labels.includes('incident') || labels.includes('ai-diagnosed')) targetStage = 'operate';
-          else if (labels.includes('release-ready')) targetStage = 'deploy';
-          else if (labels.includes('ai-verify-waiting')) targetStage = 'verify';
-          else if (labels.includes('ai-planned')) targetStage = 'plan';
+          if (labels.includes('incident') || labels.includes('ai-diagnosed') || labels.includes('ai-operate-failed')) targetStage = 'operate';
+          else if (labels.includes('release-ready') || labels.includes('ai-release-failed')) targetStage = 'deploy';
+          else if (labels.includes('ai-verify-waiting') || labels.includes('ai-verify-failed') || labels.includes('ai-built')) targetStage = 'verify';
+          else if (labels.includes('ai-planned') || labels.includes('ai-build-failed') || labels.includes('ai-specified')) targetStage = 'build';
+          else if (labels.includes('ai-design-failed') || labels.includes('ai-defined')) targetStage = 'design';
+          else if (labels.includes('ai-learn-failed')) targetStage = 'learn';
           else targetStage = 'define';
         }
       }
@@ -260,14 +262,10 @@ class TelegramClient {
       };
 
       if (!dryRun) {
-        const comment = `**Human Reply (Telegram @${senderName})**\n\n${finalParsed.text}`;
-        await trello.addComment(targetCardId, comment);
-
         // The reply is a comment on the card: the stage that asked reads it as the team's answer.
+        // `/retry` only clears failure labels & blocked state without spamming a comment on Trello.
         let confirmation = `✅ Recorded reply on Trello #${targetCardShort}. The stage that asked reads it on the next poll.`;
-        if (targetStage === 'deploy' && !/^\s*release\b(?!-)/i.test(finalParsed.text)) {
-          confirmation = `✅ Recorded reply on Trello #${targetCardShort}. To release, the reply must start with the word "release".`;
-        } else if (finalParsed.action === 'retry') {
+        if (finalParsed.action === 'retry') {
           const failureLabels = [
             'ai-define-failed', 'ai-design-failed', 'ai-build-failed', 'ai-verify-failed',
             'ai-release-failed', 'ai-operate-failed', 'ai-learn-failed', 'ai-blocked:env', 'base-red',
@@ -276,10 +274,17 @@ class TelegramClient {
             await trello.removeLabelFromCard(targetCardId, lbl).catch(() => {});
           }
           if (runnerState && typeof runnerState.clearBlocked === 'function') runnerState.clearBlocked(targetCardId);
-          confirmation = `🔄 Cleared failure labels on #${targetCardShort}. The stage will rerun on the next poll.`;
-        } else if (['fix', 'schedule', 'dismiss'].includes(finalParsed.action) && targetStage === 'operate') {
-          await trello.addLabelToCard(targetCardId, `decision:${finalParsed.action}`, 'orange');
-          confirmation = `✅ Added \`decision:${finalParsed.action}\` to #${targetCardShort}.`;
+          confirmation = `🔄 Cleared failure labels on #${targetCardShort} (${targetStage || 'stage'}). It will rerun on the next poll.`;
+        } else {
+          const comment = `**Human Reply (Telegram @${senderName})**\n\n${finalParsed.text}`;
+          await trello.addComment(targetCardId, comment);
+
+          if (targetStage === 'deploy' && !/^\s*release\b(?!-)/i.test(finalParsed.text)) {
+            confirmation = `✅ Recorded reply on Trello #${targetCardShort}. To release, the reply must start with the word "release".`;
+          } else if (['fix', 'schedule', 'dismiss'].includes(finalParsed.action) && targetStage === 'operate') {
+            await trello.addLabelToCard(targetCardId, `decision:${finalParsed.action}`, 'orange');
+            confirmation = `✅ Added \`decision:${finalParsed.action}\` to #${targetCardShort}.`;
+          }
         }
 
         await this.sendMessage(confirmation, { replyToMessageId: msg.message_id }).catch(() => {});

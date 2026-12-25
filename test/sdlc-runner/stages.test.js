@@ -1073,19 +1073,23 @@ test('verify: e2e-all runs with the gate environment before the review', async (
   assert.strictEqual(e2e.timeoutMs, 15 * 60 * 1000);
 });
 
-const mergeVote = (aspect) => writes({ '.define/route.json': JSON.stringify({ aspect, verdict: 'merge' }) });
+const mergeVotes = (extra = {}) => writes({
+  '.define/routes.json': JSON.stringify({
+    votes: ['spec', 'security', 'scope', 'ux'].map((aspect) => ({ aspect, verdict: 'merge' })),
+  }),
+  ...extra,
+});
 const DOCS = 'docs/stories/7-add-login';
 
 test('verify: each specialist votes read-only on the final tree, for any kind of work; autoMerge merges at that commit', async () => {
   const t = makeVerifyStory({ repo: { autoMerge: true } });
-  const vote = (aspect) => writes({ '.define/route.json': JSON.stringify({ aspect, verdict: 'merge' }), 'src/a.js': `changed by ${aspect}` });
-  const agent = fakeAgent([writes(NO_FINDINGS), vote('spec'), vote('security'), vote('scope'), vote('ux')]);
+  const agent = fakeAgent([writes(NO_FINDINGS), mergeVotes({ 'src/a.js': 'changed by route' })]);
   agent.scriptsVotes = true;
   t.args.gemini = agent;
   const result = await runVerifyStage(t.args);
   assert.strictEqual(result.route, 'route:agent', JSON.stringify(result));
   assert.strictEqual(result.merged, true);
-  assert.deepStrictEqual(stagesOf(agent), ['review', 'route', 'route', 'route', 'route']);
+  assert.deepStrictEqual(stagesOf(agent), ['review', 'route']);
   assert.strictEqual(git(['show', `${t.branchName}:src/a.js`], t.originPath), 'story');
   const create = t.ghCalls.find((a) => a[0] === 'pr' && a[1] === 'create');
   assert.strictEqual(create[create.indexOf('--label') + 1], 'route:agent');
@@ -1100,10 +1104,16 @@ async function askedVerifyStory(options = {}) {
   const t = makeVerifyStory(options);
   const agent = fakeAgent([
     writes(NO_FINDINGS),
-    mergeVote('spec'),
-    writes({ '.define/route.json': JSON.stringify({ aspect: 'security', verdict: 'human', humanChecks: [{ reason: 'personal-data', detail: 'stores the birth date' }] }) }),
-    mergeVote('scope'),
-    mergeVote('ux'),
+    writes({
+      '.define/routes.json': JSON.stringify({
+        votes: [
+          { aspect: 'spec', verdict: 'merge' },
+          { aspect: 'security', verdict: 'human', humanChecks: [{ reason: 'personal-data', detail: 'stores the birth date' }] },
+          { aspect: 'scope', verdict: 'merge' },
+          { aspect: 'ux', verdict: 'merge' },
+        ],
+      }),
+    }),
   ]);
   agent.scriptsVotes = true;
   t.args.gemini = agent;

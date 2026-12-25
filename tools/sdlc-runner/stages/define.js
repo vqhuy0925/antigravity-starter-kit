@@ -38,6 +38,7 @@ async function runDefineStage({ card, config, trello, gh, gemini, telegram = nul
     worktreeName: `${card.idShort}-define`,
     fromOrigin: true,
     preflight: null,
+    skipSetup: true,
     steps: [{
       type: 'agent',
       name: 'define-agent',
