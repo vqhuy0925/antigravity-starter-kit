@@ -80,8 +80,9 @@ async function collectPreflight({ config, proj, set, runCmd = runShellCommand, n
     }
   }
 
+  const exec = runCmd || runShellCommand;
   for (const c of commands) {
-    const res = await runCmd(c.command, c.cwd, PREFLIGHT_TIMEOUT_MS);
+    const res = await exec(c.command, c.cwd, PREFLIGHT_TIMEOUT_MS);
     entries.push({ name: c.name, ok: Boolean(res.ok), detail: res.ok ? '' : tailOutput(res.stdout || res.stderr || '') });
   }
   return entries;

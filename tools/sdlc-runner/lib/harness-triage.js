@@ -8,10 +8,10 @@ const APP_PATH_PATTERN = /(dental-crm-backend|dental-crm-ui|gradlew|junit|vitest
  * Classify a failure signal into `'transient'`, `'harness'`, or `'app'`.
  * Transient upstream/network errors take precedence even when thrown from `tools/sdlc-runner/`.
  */
-function classifyFailure({ error = '', stack = '', failingFile = '', targetRepo = '', operateFlag = null } = {}) {
+function classifyFailure({ error = '', stack = '', failingFile = '', targetRepo = '', operateFlag = null, failureClass = null } = {}) {
   const combined = `${error}\n${stack}\n${failingFile}`;
   if (TRANSIENT_PATTERN.test(combined)) return 'transient';
-  if (operateFlag === 'harness') return 'harness';
+  if (failureClass === 'harness' || operateFlag === 'harness') return 'harness';
   if (operateFlag === 'app') return 'app';
   if (HARNESS_PATH_PATTERN.test(combined)) return 'harness';
   if (targetRepo || APP_PATH_PATTERN.test(combined)) return 'app';

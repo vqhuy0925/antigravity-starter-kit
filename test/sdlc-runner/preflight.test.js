@@ -96,3 +96,13 @@ test('runDoctor returns false when a requires entry is not met', async () => {
   assert.strictEqual(ok, false);
   assert.ok(lines.some((l) => l.startsWith('❌') && l.includes('requires.node')));
 });
+
+test('runPreflight falls back to runShellCommand when runCmd is null', async () => {
+  const proj = {
+    repos: {
+      app: { repoPath: process.cwd(), preflight: [{ name: 'node', command: 'node -v' }] },
+    },
+  };
+  const res = await runPreflight({ config: {}, proj, set: 'repo', runCmd: null, tools: false });
+  assert.strictEqual(res.ok, true);
+});

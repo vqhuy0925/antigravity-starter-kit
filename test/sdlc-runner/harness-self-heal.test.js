@@ -89,6 +89,7 @@ test('TC09-TC13: classifyFailure separates harness, app, and transient signals',
   assert.strictEqual(classifyFailure({ error: 'connect ETIMEDOUT 1.2.3.4:443' }), 'transient');
   assert.strictEqual(classifyFailure({ error: 'HTTP 429 Too Many Requests' }), 'transient');
   assert.strictEqual(classifyFailure({ error: 'HTTP 503 Service Unavailable', stack: 'at TrelloClient (tools/sdlc-runner/lib/trello.js:55:11)' }), 'transient');
+  assert.strictEqual(classifyFailure({ error: 'runCmd is not a function', failureClass: 'harness' }), 'harness');
 });
 
 // ---------------------------------------------------------------------------

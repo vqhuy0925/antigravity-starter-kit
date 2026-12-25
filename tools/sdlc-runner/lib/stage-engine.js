@@ -210,7 +210,8 @@ async function checkPreflight(run) {
   const { def } = run;
   if (!def.preflight) return;
   const startedAt = now(run);
-  const { config, runCmd } = def.ctx;
+  const { config } = def.ctx;
+  const runCmd = def.ctx.runCmd || runShellCommand;
   const res = await runPreflight({ config, proj: def.proj, set: def.preflight, runCmd, tools: true });
   logEvent(run, 'preflight', res.ok ? 'green' : 'red', startedAt);
   if (res.ok) return;
