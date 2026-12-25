@@ -440,3 +440,39 @@ test('stage-engine skips setupCommand when skipSetup is true', async () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('evaluatePlanEscalation deduplicates raw file paths already explained in ## Escalations', () => {
+  const { evaluatePlanEscalation } = require('../../tools/sdlc-runner/lib/policy');
+  const res = evaluatePlanEscalation({
+    files: ['db/changelog/054-master.sql', 'db/changeLog.xml'],
+    planMarkdown: '## Escalations\n- schema: Create new master_data table without touching existing data (054-master.sql, changeLog.xml) — Proposal: go on\n',
+    policy: { default: { schema: ['*.sql', '*changeLog*'] }, projects: {} },
+  });
+  assert.strictEqual(res.escalates, true);
+  assert.deepStrictEqual(res.reasons, [
+    'schema: Create new master_data table without touching existing data (054-master.sql, changeLog.xml) — Proposal: go on',
+  ]);
+});
+
+test('buildKnowledgeIndex uses 1-line index for older stories and omits ## Stories for code-only stages', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'knowledge-scope-'));
+  try {
+    for (let i = 1; i <= 4; i++) {
+      const dir = path.join(tmp, 'docs', 'stories', `${i}-story-${i}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'intent.md'), `# Intent: Story ${i}\n`);
+      fs.writeFileSync(path.join(dir, 'questions.md'), `### Q-001 [Define] answered: Q${i}?\nAnswer: A${i}\n`);
+    }
+    const defineIdx = buildKnowledgeIndex({ projectDir: tmp, stage: 'define', detailStories: 2 });
+    assert.match(defineIdx, /### Older stories/);
+    assert.match(defineIdx, /- #1 story-1: Story 1/);
+    assert.doesNotMatch(defineIdx, /Q1\?/);
+    assert.match(defineIdx, /Q3\?/);
+
+    const buildIdx = buildKnowledgeIndex({ projectDir: tmp, stage: 'build' });
+    assert.doesNotMatch(buildIdx, /^## Stories/m);
+    assert.match(buildIdx, /## Decisions in force/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

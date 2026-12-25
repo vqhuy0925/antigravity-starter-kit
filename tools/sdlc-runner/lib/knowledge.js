@@ -103,8 +103,11 @@ function storyQuestionLines(storyDir, answerLength) {
  * The index as Markdown. `projectDir`: the folder that holds the project's documents (the documents
  * repository); `docsDir` and `adrDir` are relative to it; paths in the index are relative to `rootDir`.
  */
+const CODE_ONLY_STAGES = new Set(['build', 'review', 'route', 'fix', 'repair']);
+
 function buildKnowledgeIndex({
   projectDir, docsDir = 'docs/stories', adrDir = 'docs/adr', rootDir = null, name = null, answerLength = 240, lessonLines = 30,
+  stage = null, detailStories = 3,
 }) {
   const root = rootDir || projectDir;
   const rel = (p) => path.relative(root, p).replace(/\\/g, '/');
@@ -160,20 +163,34 @@ function buildKnowledgeIndex({
     out.push('');
   }
 
-  out.push('## Stories', '');
-  const stories = readStories(storiesPath);
-  if (stories.length === 0) out.push('No story yet.', '');
-  for (const s of stories) {
-    const raw = firstHeading(path.join(s.dir, 'intent.md')) || firstHeading(path.join(s.dir, 'spec.md'));
-    const title = raw.replace(/^(Intent|Spec|Specification)\s*:\s*/, '');
-    const named = title && !['Intent', 'Spec', 'Specification'].includes(title) ? `: ${title}` : '';
-    out.push(`### #${s.number} ${s.slug}${named}`);
-    const files = fs.readdirSync(s.dir).filter((f) => f.endsWith('.md')).sort();
-    out.push(`Documents: \`${rel(s.dir)}/\`${files.length ? ` (${files.join(', ')})` : ''}`);
-    const questions = storyQuestionLines(s.dir, answerLength);
-    if (questions.length > 0) out.push(...questions);
-    else out.push('No question was asked.');
-    out.push('');
+  if (!CODE_ONLY_STAGES.has(stage)) {
+    out.push('## Stories', '');
+    const stories = readStories(storiesPath);
+    if (stories.length === 0) out.push('No story yet.', '');
+    const recentStories = stories.slice(0, detailStories);
+    const olderStories = stories.slice(detailStories);
+    for (const s of recentStories) {
+      const raw = firstHeading(path.join(s.dir, 'intent.md')) || firstHeading(path.join(s.dir, 'spec.md'));
+      const title = raw.replace(/^(Intent|Spec|Specification)\s*:\s*/, '');
+      const named = title && !['Intent', 'Spec', 'Specification'].includes(title) ? `: ${title}` : '';
+      out.push(`### #${s.number} ${s.slug}${named}`);
+      const files = fs.readdirSync(s.dir).filter((f) => f.endsWith('.md')).sort();
+      out.push(`Documents: \`${rel(s.dir)}/\`${files.length ? ` (${files.join(', ')})` : ''}`);
+      const questions = storyQuestionLines(s.dir, answerLength);
+      if (questions.length > 0) out.push(...questions);
+      else out.push('No question was asked.');
+      out.push('');
+    }
+    if (olderStories.length > 0) {
+      out.push('### Older stories (1-line index; use ksearch or read folder if needed)', '');
+      for (const s of olderStories) {
+        const raw = firstHeading(path.join(s.dir, 'intent.md')) || firstHeading(path.join(s.dir, 'spec.md'));
+        const title = raw.replace(/^(Intent|Spec|Specification)\s*:\s*/, '');
+        const named = title && !['Intent', 'Spec', 'Specification'].includes(title) ? `: ${title}` : '';
+        out.push(`- #${s.number} ${s.slug}${named} → \`${rel(s.dir)}/\``);
+      }
+      out.push('');
+    }
   }
 
   const lessonEntries = [];
@@ -206,14 +223,14 @@ function buildKnowledgeIndex({
  * Write `.define/knowledge.md` for a stage workspace, from the worktree of the documents repository.
  * Called just before an agent starts. Never stops a stage: returns false when nothing was written.
  */
-function writeKnowledgeIndex({ worktreePath, worktrees, proj }) {
+function writeKnowledgeIndex({ worktreePath, worktrees, proj, stage = null }) {
   try {
     const docs = (worktrees || []).find((wt) => wt.isDocsRepo) || (worktrees || [])[0];
     if (!docs || !proj || !proj.docsDir) return false;
     const adrDir = proj.adrDir || 'docs/adr';
     if (!isDir(path.join(docs.wtPath, proj.docsDir)) && !isDir(path.join(docs.wtPath, adrDir)) && !isDir(path.join(docs.wtPath, 'docs', 'lessons'))) return false;
     const index = buildKnowledgeIndex({
-      projectDir: docs.wtPath, docsDir: proj.docsDir, adrDir, rootDir: worktreePath, name: proj.name,
+      projectDir: docs.wtPath, docsDir: proj.docsDir, adrDir, rootDir: worktreePath, name: proj.name, stage,
     });
     const defineDir = path.join(worktreePath, '.define');
     fs.mkdirSync(defineDir, { recursive: true });

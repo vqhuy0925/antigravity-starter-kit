@@ -348,7 +348,7 @@ async function runAgent(run, { stage, skill, files, timeoutMinutes }) {
   });
   // What the project already decided, from the run's own worktree. Never a reason to fail a stage.
   if (run.def.knowledge !== false) {
-    writeKnowledgeIndex({ worktreePath: run.worktreePath, worktrees: run.worktrees, proj: run.def.proj });
+    writeKnowledgeIndex({ worktreePath: run.worktreePath, worktrees: run.worktrees, proj: run.def.proj, stage: stage || run.def.name });
   }
   // Without a limit of the step's own, the agent runner chooses one by stage.
   const args = { stage, worktreePath: run.worktreePath, cardId: card.idShort, ...(timeoutMinutes ? { timeoutMinutes } : {}) };
