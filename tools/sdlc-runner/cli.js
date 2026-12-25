@@ -267,6 +267,29 @@ async function prePass({ config, trello, gh, state, runCmd, dryRun, cardsByList 
   return { summary, skip };
 }
 
+function shouldRunOperateProbes({ config, dryRun, now = Date.now() }) {
+  const intervalMin = config.operateProbeIntervalMinutes;
+  if (!intervalMin || intervalMin <= 0 || dryRun || !config.logDir) return { run: true, stateFile: null };
+  const stateFile = path.join(config.logDir, 'operate-probe-state.json');
+  try {
+    if (fs.existsSync(stateFile)) {
+      const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (parsed && typeof parsed.lastProbeAt === 'number' && now - parsed.lastProbeAt < intervalMin * 60 * 1000) {
+        return { run: false, stateFile };
+      }
+    }
+  } catch (_) {
+    // Corrupt state file: run probes and overwrite.
+  }
+  return { run: true, stateFile };
+}
+
+function recordOperateProbeRun(stateFile, now = Date.now()) {
+  if (!stateFile) return;
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(stateFile, JSON.stringify({ lastProbeAt: now }), 'utf8');
+}
+
 /**
  * Execute one full Level 4 poll cycle: the pre-pass, Telegram replies, Operate probes, and Trello stage lists.
  * Supports both classic 9-column boards and compact Kanban boards (e.g. To Do -> Doing -> Ready to Test).
@@ -299,10 +322,14 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
     }
   }
 
-  // 1. Operate health & staging log probes for all configured projects
-  for (const projName of Object.keys(config.projects)) {
-    const probe = await runOperateProbes({ projectName: projName, config, trello, telegram, dryRun });
-    if (!probe.ok) summary.push({ stage: 'operate-probe', project: projName, failures: probe.failures, deduplicated: Boolean(probe.deduplicated) });
+  // 1. Operate health & staging log probes for all configured projects (throttled when operateProbeIntervalMinutes is set)
+  const probeGate = shouldRunOperateProbes({ config, dryRun });
+  if (probeGate.run) {
+    for (const projName of Object.keys(config.projects)) {
+      const probe = await runOperateProbes({ projectName: projName, config, trello, telegram, dryRun });
+      if (!probe.ok) summary.push({ stage: 'operate-probe', project: projName, failures: probe.failures, deduplicated: Boolean(probe.deduplicated) });
+    }
+    recordOperateProbeRun(probeGate.stateFile);
   }
 
   // Detect compact Kanban mode where multiple AI stages share the same list (e.g. "Doing")
@@ -582,4 +609,6 @@ module.exports = {
   createDeps,
   pollOnce,
   runDoctor,
+  shouldRunOperateProbes,
+  recordOperateProbeRun,
 };

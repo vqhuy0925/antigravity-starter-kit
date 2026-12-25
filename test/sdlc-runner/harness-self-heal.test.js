@@ -338,3 +338,21 @@ test('TC27-TC29: knowledge.js indexes docs/lessons/*.md, deduplicates, and ignor
   const idx2 = buildKnowledgeIndex({ projectDir: emptyDir });
   assert.match(idx2, /0001-only\.md/);
 });
+
+test('operateProbeIntervalMinutes throttles Operate probes separately from pollIntervalMinutes', () => {
+  const { shouldRunOperateProbes, recordOperateProbeRun } = require('../../tools/sdlc-runner/cli');
+  const logDir = makeTempDir();
+  const cfg = { logDir, operateProbeIntervalMinutes: 5 };
+
+  const g1 = shouldRunOperateProbes({ config: cfg, dryRun: false, now: 1_000_000 });
+  assert.strictEqual(g1.run, true);
+  recordOperateProbeRun(g1.stateFile, 1_000_000);
+
+  // 30 seconds later: skipped
+  const g2 = shouldRunOperateProbes({ config: cfg, dryRun: false, now: 1_030_000 });
+  assert.strictEqual(g2.run, false);
+
+  // 5 minutes later: runs again
+  const g3 = shouldRunOperateProbes({ config: cfg, dryRun: false, now: 1_300_000 });
+  assert.strictEqual(g3.run, true);
+});
