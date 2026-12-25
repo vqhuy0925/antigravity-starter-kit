@@ -366,7 +366,7 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
 
   // 0. Sync incoming human replies from Telegram group to Trello first
   if (telegram && typeof telegram.syncReplies === 'function' && telegram.isConfigured()) {
-    const replies = await telegram.syncReplies({ trello, dryRun });
+    const replies = await telegram.syncReplies({ trello, dryRun, state: runnerState });
     for (const r of replies) {
       summary.push({ stage: 'telegram-reply', ...r });
     }
