@@ -498,3 +498,28 @@ test('buildKnowledgeIndex uses 1-line index for older stories and omits ## Stori
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('verifyWorktreeRails ignores pre-existing benign key strings on HEAD and still catches added secrets', () => {
+  const { execFileSync } = require('child_process');
+  const { verifyWorktreeRails } = require('../../tools/sdlc-runner/lib/rails');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rails-diff-'));
+  try {
+    execFileSync('git', ['init'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'pipe' });
+    const pemHeader = '-----BEGIN ' + 'PRIVATE KEY-----';
+    fs.writeFileSync(path.join(dir, 'build.gradle'), `dependencies {}\n// ${pemHeader}\n`);
+    execFileSync('git', ['add', 'build.gradle'], { cwd: dir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'pipe' });
+
+    fs.writeFileSync(path.join(dir, 'build.gradle'), `dependencies { implementation 'a:b:1' }\n// ${pemHeader}\n`);
+    const safeRes = verifyWorktreeRails({ worktreePath: dir, changedFiles: ['build.gradle'], stage: 'build' });
+    assert.strictEqual(safeRes.ok, true);
+
+    fs.writeFileSync(path.join(dir, 'build.gradle'), `dependencies { implementation 'a:b:1' }\nconst k = "${pemHeader}";\n// ${pemHeader}\n`);
+    const badRes = verifyWorktreeRails({ worktreePath: dir, changedFiles: ['build.gradle'], stage: 'build' });
+    assert.strictEqual(badRes.ok, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
