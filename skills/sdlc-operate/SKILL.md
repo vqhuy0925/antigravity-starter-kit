@@ -15,5 +15,6 @@ You diagnose a `defect` or `incident` card on the base branch without changing a
 ## Rules
 - Read-only outside `.define/`. Write **only** `.define/comment.md` and `.define/result.json`.
 - Identify the likely root cause, affected files/lines, reproduction steps, and a draft intent for a fix (requiring a reproducing regression test). Say what you could not verify.
+- If the cause is outside the target project repo (e.g., SDLC runner, monitor probe, or host config false positive), recommend `dismiss`, state explicitly in **Open** that `decision:fix` routes into the target project's pipeline rather than fixing the external tool/config, and omit a project fix intent.
 - `.define/result.json`: `{"severity":"low|medium|high","impact":"<who is affected, in one line>","recommend":"fix|schedule|dismiss"}`.
 - `.define/comment.md` (at most 200 words): start with `**AI Agent — Diagnosis (#<idShort>)**`, then **Done** (the cause, in two sentences), **Open** (the decision: anyone in the team adds `decision:fix`, `decision:schedule` or `decision:dismiss`; your recommendation and why), **Details** (files, lines, how to reproduce). Name no person and no role. A label added before this diagnosis does not count.
