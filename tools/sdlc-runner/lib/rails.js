@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { findSecret } = require('../../../hooks/secret-scan');
 const { isDecisionRecordPath } = require('./knowledge');
 
@@ -91,6 +92,25 @@ function isPathAllowedForStage(filePath, stage, { docsDir = 'docs/stories', stor
 }
 
 /**
+ * Return only added lines for a file tracked on HEAD, or null if untracked / non-git.
+ */
+function addedLinesIfTracked(worktreePath, file) {
+  try {
+    execFileSync('git', ['cat-file', '-e', `HEAD:${file}`], { cwd: worktreePath, stdio: 'pipe' });
+    const diff = execFileSync('git', ['diff', '-U0', 'HEAD', '--', file], {
+      cwd: worktreePath, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return diff
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+      .map((l) => l.slice(1))
+      .join('\n');
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
  * Scan changed files in worktree for scope violations and hardcoded secrets.
  */
 function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, storySlug, adrDir = null }) {
@@ -102,7 +122,8 @@ function verifyWorktreeRails({ worktreePath, changedFiles, stage, docsDir, story
     }
     const full = path.join(worktreePath, file);
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      const content = fs.readFileSync(full, 'utf8');
+      const added = addedLinesIfTracked(worktreePath, file);
+      const content = added !== null ? added : fs.readFileSync(full, 'utf8');
       const secretLabel = findSecret(content);
       if (secretLabel) {
         violations.push(`Secret detected (${secretLabel}) in ${file}`);
