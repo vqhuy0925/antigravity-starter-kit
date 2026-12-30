@@ -23,6 +23,7 @@ const { getBaseResult } = require('./lib/base-check');
 const { appendCardEvent } = require('./lib/events');
 const { HarnessIncidentStore } = require('./lib/harness-incidents');
 const { classifyFailure } = require('./lib/harness-triage');
+const { summarizePollState, writeWatcherStatus } = require('./lib/watcher-status');
 const { runHarnessFixStage } = require('./stages/harness-fix');
 const { getProjectRepos } = require('./stages/common');
 
@@ -497,6 +498,11 @@ async function pollOnce({ config, trello, gh, gemini, telegram = null, dryRun = 
       }
       summary.push({ stage: item.stage, card: card.idShort, ...res });
     }
+  }
+
+  if (!dryRun) {
+    const { state: overallState, cards } = summarizePollState(summary);
+    writeWatcherStatus({ config, payload: { state: overallState, active: null, cards } });
   }
 
   return summary;

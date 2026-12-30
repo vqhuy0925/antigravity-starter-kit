@@ -523,3 +523,24 @@ test('verifyWorktreeRails ignores pre-existing benign key strings on HEAD and st
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('writeWatcherStatus mirrors status JSON and summarizePollState prioritizes failed > waiting > idle', () => {
+  const { summarizePollState, writeWatcherStatus } = require('../../tools/sdlc-runner/lib/watcher-status');
+  assert.strictEqual(summarizePollState([{ card: 1, stage: 'learn', status: 'skipped' }]).state, 'idle');
+  assert.strictEqual(summarizePollState([{ card: 1, stage: 'operate', status: 'waiting' }]).state, 'waiting');
+  assert.strictEqual(summarizePollState([{ card: 1, stage: 'operate', status: 'waiting' }, { card: 2, stage: 'build', status: 'failed' }]).state, 'failed');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'watcher-stat-'));
+  const mirror = path.join(tmp, 'mirror', 'watcher-status.json');
+  try {
+    const ok = writeWatcherStatus({
+      config: { logDir: tmp, statusMirrorPath: mirror },
+      payload: { state: 'working', active: { card: 198, stage: 'build' } },
+    });
+    assert.strictEqual(ok, true);
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(tmp, 'watcher-status.json'), 'utf8')).active.card, 198);
+    assert.strictEqual(JSON.parse(fs.readFileSync(mirror, 'utf8')).state, 'working');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

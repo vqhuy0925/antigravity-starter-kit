@@ -11,6 +11,7 @@ const { appendCardEvent } = require('./events');
 const { getBaseResult } = require('./base-check');
 const { prepareStageWorkspace } = require('./gemini');
 const { writeKnowledgeIndex } = require('./knowledge');
+const { writeWatcherStatus } = require('./watcher-status');
 const { AI_COMMENT_PREFIX } = require('./trello');
 const {
   runShellCommand,
@@ -979,6 +980,16 @@ async function runStage(def) {
   if (!claimed) {
     state.clearClaim(card.id, def.name);
     return { status: 'skipped', reason: 'already claimed or failed' };
+  }
+
+  if (!dryRun) {
+    writeWatcherStatus({
+      config: def.ctx.config,
+      payload: {
+        state: 'working',
+        active: { card: card.idShort, title: card.name, stage: def.name, startedAt: new Date().toISOString() },
+      },
+    });
   }
 
   let result;
